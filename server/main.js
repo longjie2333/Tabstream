@@ -294,10 +294,7 @@ wss.on('connection', (ws) => {
     let m
     try {
       m = JSON.parse(data)
-      if (m.type === 'received') {
-        ws.pendingBytes -= ws.inFlight.shift() || 0
-        return
-      }
+      if (m.type === 'received') return browser.media.received(ws)
       if (m.type === 'ping') return send({ type: 'pong', time: m.time, server: Date.now() })
       if (m.type === 'takeover') {
         control(ws)

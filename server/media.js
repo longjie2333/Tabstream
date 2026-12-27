@@ -113,6 +113,16 @@ export function congested(peer) {
   return peer.bufferedAmount > 192 * 1024 || peer.pendingBytes >= 96 * 1024 || peer.inFlight.length >= 6
 }
 
+const frameInterval = 1000 / 30
+
+function sendPacket(peer, bytes) {
+  if (peer.config?.ackFrames) {
+    peer.inFlight.push(bytes.length)
+    peer.pendingBytes += bytes.length
+  }
+  peer.send(bytes)
+}
+
 export class Media {
   generation = 0
   quality = 75
@@ -146,6 +156,14 @@ export class Media {
     this.encoder = null
     clearTimeout(this.idle)
     clearTimeout(this.encoderTimeout)
+    // A failed AVC encoder may have been running at reduced resolution.
+    if (this.mode === 'jpeg') this.scale = 1
+    for (const peer of this.browser.clients) {
+      clearTimeout(peer.jpegTimer)
+      peer.jpegTimer = null
+      peer.jpeg = null
+      peer.nextJpeg = 0
+    }
     this.previous = null
     this.last = 0
     this.nextFrame = 0
@@ -181,31 +199,74 @@ export class Media {
     if (tab !== this.tab) return
     const now = Date.now()
     if (data === this.previous) return
-    // Track the 30 Hz deadline across small CDP scheduling variations.
-    if (now >= this.nextFrame - 4) {
-      this.nextFrame = Math.max(now - 8, this.nextFrame) + 1000 / 30
+    const time = metadata.timestamp ? metadata.timestamp * 1000 : now
+    if (this.mode === 'jpeg') {
+      clearTimeout(this.idle)
       this.previous = data
       this.last = now
-      this.encode(Buffer.from(data, 'base64'), metadata.timestamp ? metadata.timestamp * 1000 : now)
+      this.queueJpeg(data, time)
+      return
+    }
+    // Track the 30 Hz deadline across small CDP scheduling variations.
+    if (now >= this.nextFrame - 4) {
+      this.nextFrame = Math.max(now - 8, this.nextFrame) + frameInterval
+      this.previous = data
+      this.last = now
+      this.encodeH264(Buffer.from(data, 'base64'), time)
     }
     this.still(this.generation, 420)
+  }
+  queueJpeg(data, time) {
+    // JPEGs are independent. Share one lazy packet and replace unsent frames per viewer.
+    const frame = { data, time }
+    for (const peer of this.browser.clients) {
+      peer.jpeg = frame
+      this.flushJpeg(peer)
+    }
+  }
+  received(peer) {
+    peer.pendingBytes -= peer.inFlight.shift() || 0
+    this.flushJpeg(peer)
+  }
+  flushJpeg(peer) {
+    const frame = peer.jpeg
+    if (!frame || peer.jpegTimer) return
+    const now = Date.now()
+    const blocked = congested(peer)
+    if (blocked && peer.inFlight.length) return // The next receipt will resume delivery.
+    const next = peer.nextJpeg ?? 0
+    const delay = blocked ? frameInterval : next - now
+    if (delay > 4) {
+      // Also drain the last change when the page stops producing frames.
+      peer.jpegTimer = setTimeout(() => {
+        peer.jpegTimer = null
+        if (this.browser.clients.has(peer)) this.flushJpeg(peer)
+      }, delay)
+      return
+    }
+    peer.nextJpeg = Math.max(now - 8, next) + frameInterval
+    peer.jpeg = null
+    frame.bytes ??= packet(this.generation, frame.time, Buffer.from(frame.data, 'base64'), 0)
+    sendPacket(peer, frame.bytes)
   }
   still(generation, delay) {
     clearTimeout(this.idle)
     this.idle = setTimeout(async () => {
       const time = Date.now()
+      const quality = this.mode === 'jpeg' ? this.quality : 94
       const image = await this.tab
-        ?.send('Page.captureScreenshot', { format: 'jpeg', quality: 94, fromSurface: true })
+        ?.send('Page.captureScreenshot', { format: 'jpeg', quality, fromSurface: true })
         .catch(() => null)
       if (image && generation === this.generation && this.last < time) {
-        if (this.scale < 1 && this.mode === 'h264') {
+        if (this.mode === 'jpeg') this.queueJpeg(image.data, time)
+        else if (this.scale < 1) {
           this.scale = 1
           this.restart()
-        } else this.encode(Buffer.from(image.data, 'base64'), time)
+        } else this.encodeH264(Buffer.from(image.data, 'base64'), time)
       }
     }, delay)
   }
-  encode(data, time) {
+  encodeH264(data, time) {
     const generation = this.generation
     const peers = [...this.browser.clients]
     if (!peers.length) return
@@ -237,14 +298,9 @@ export class Media {
         }
         if (flags === 3 && c.needsKey) continue
         if (flags !== 3) c.needsKey = false
-        if (c.config?.ackFrames) {
-          c.inFlight.push(bytes.length)
-          c.pendingBytes += bytes.length
-        }
-        c.send(bytes)
+        sendPacket(c, bytes)
       }
     }
-    if (this.mode === 'jpeg') return emit(time, data, 0)
     const fail = () => {
       if (generation !== this.generation) return
       this.mode = 'jpeg'

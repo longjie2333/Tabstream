@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto'
 import { auth, destination, parseAddress, resolvePublic } from '../server/security.js'
 import { Activation } from '../server/browser.js'
 import { changeBookmarks, restoreBookmarks } from '../server/bookmarks.js'
-import { packet, congested } from '../server/media.js'
+import { Media, packet, congested } from '../server/media.js'
 import { spawnSync } from 'node:child_process'
 
 test('token exchange, signed cookie, expiration, HTTPS and cross-origin rejection', () => {
@@ -143,6 +143,55 @@ test('frame window also limits unacknowledged media behind a forwarding proxy', 
   assert.equal(congested(peer), false)
   peer.inFlight.push(1, 1, 1, 1, 1)
   assert.ok(congested(peer))
+})
+test('JPEG keeps the capture settings and delivers the latest frame independently per viewer', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 })
+  const captures = []
+  const active = {
+    url: 'https://example.org/',
+    async send(method, options) {
+      if (method === 'Page.startScreencast' || method === 'Page.captureScreenshot') captures.push(options)
+      return { data: Buffer.from('fallback').toString('base64') }
+    },
+  }
+  const viewer = () => ({
+    config: { ackFrames: true },
+    bufferedAmount: 0,
+    pendingBytes: 0,
+    inFlight: [],
+    frames: [],
+    send(bytes) {
+      this.frames.push(bytes.subarray(13).toString())
+    },
+  })
+  const fast = viewer(),
+    slow = viewer()
+  const media = new Media({ active, clients: new Set([fast, slow]), publish() {} })
+  const frame = (text) => media.frame(active, { data: Buffer.from(text).toString('base64'), metadata: {} })
+  await media.configure({ mode: 'jpeg', width: 1280, height: 720, quality: 85, zoom: 100 })
+  const large = 'x'.repeat(100000)
+  frame(large)
+  t.mock.timers.tick(40)
+  frame('skipped')
+  media.received(fast)
+  frame('intermediate')
+  frame('final')
+  t.mock.timers.tick(1000)
+  assert.deepEqual(fast.frames, [large, 'skipped', 'final'])
+  assert.deepEqual(slow.frames, [large])
+  media.received(slow)
+  assert.deepEqual(slow.frames, [large, 'final'])
+  assert.equal(media.generation, 1)
+  assert.deepEqual(captures, [
+    { format: 'jpeg', quality: 85, maxWidth: 1280, maxHeight: 720, everyNthFrame: 1 },
+  ])
+
+  frame('old tab')
+  await media.restart()
+  t.mock.timers.tick(200)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(captures.at(-1).quality, 85)
+  assert.deepEqual(slow.frames, [large, 'final', 'fallback'])
 })
 test('installer syntax', { skip: process.platform === 'win32' }, () => {
   for (const script of ['scripts/install.sh', 'scripts/uninstall.sh', 'tests/install.sh']) {

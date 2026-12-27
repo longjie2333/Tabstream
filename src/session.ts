@@ -167,7 +167,10 @@ export function useSession(openFiles: (target: FileTarget) => void) {
         if (socket !== ws.current) return
         if (e.data instanceof ArrayBuffer) {
           send('received')
-          if (!pending.current || new DataView(e.data).getUint8(0) === 1) receive.feed(e.data)
+          // A static tab's only JPEG can arrive after its state but before the action ack.
+          const flags = new DataView(e.data).getUint8(0)
+          if (!pending.current || flags === 1 || (flags === 0 && pending.current.id === remote.current.active))
+            receive.feed(e.data)
           return
         }
         const m = JSON.parse(e.data)

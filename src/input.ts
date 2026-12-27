@@ -76,16 +76,18 @@ export function bindInput(
     if (prefs().predict && dy) {
       if (!canvas.style.transform) offset = 0
       offset = Math.max(-48, Math.min(48, offset + dy * 0.28))
-      canvas.style.transform = 'translateY(' + -offset + 'px)'
+      // Fractional device pixels blend adjacent rows of text during prediction.
+      const shift = Math.round(offset * devicePixelRatio) / devicePixelRatio
+      canvas.style.transform = 'translateY(' + -shift + 'px)'
       // Stretch the last row of pixels to cover just the exposed edge.
       const edge = canvas.parentElement!.querySelector<HTMLCanvasElement>('.edge')!
       edge.width = canvas.width
-      const bottom = offset > 0
+      const bottom = shift > 0
       edge
         .getContext('2d')
         ?.drawImage(canvas, 0, bottom ? canvas.height - 1 : 0, canvas.width, 1, 0, 0, canvas.width, 1)
       edge.style.top = bottom ? 'auto' : '0'
-      edge.style.height = Math.ceil(Math.abs(offset)) + 'px'
+      edge.style.height = Math.ceil(Math.abs(shift)) + 'px'
       clearTimeout(reset)
       reset = window.setTimeout(() => {
         canvas.style.transform = ''

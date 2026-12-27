@@ -107,7 +107,7 @@ export class Receiver {
         const head = new DataView(next)
         try {
           this.paint(
-            await createImageBitmap(new Blob([next.slice(13)], { type: 'image/jpeg' })),
+            await createImageBitmap(new Blob([new Uint8Array(next, 13)], { type: 'image/jpeg' })),
             head.getFloat64(5),
             head.getUint32(1),
           )
