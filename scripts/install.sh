@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ $EUID == 0 ]] || { echo '请使用 sudo bash scripts/install.sh'; exit 1; }
+root=/opt/tabstream
+etc=/etc/tabstream
+data=/var/lib/tabstream
+runtime=$root/runtime
+export PATH="$runtime/bin:$PATH"
+export DEBIAN_FRONTEND=noninteractive
+umask 022
+mkdir -p "$runtime"
+exec 9>"$root/install.lock"
+flock -n 9 || { echo '安装已在运行'; exit 1; }
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+. /etc/os-release
+if [[ ! -e $runtime/deps-$VERSION_ID ]]; then
+ apt-get update -qq
+ apt-get install -y --no-install-recommends curl openssl ca-certificates xz-utils ffmpeg fonts-liberation fonts-noto-cjk fonts-dejavu-core iproute2 unzip
+ if [[ $ID == debian ]]; then
+  apt-get install -y --no-install-recommends chromium chromium-sandbox
+ else
+  # Ubuntu's chromium-browser package delegates to snap (unavailable in containers).
+  sound=libasound2
+  if dpkg --compare-versions "$VERSION_ID" ge 24.04; then sound=libasound2t64; fi
+  apt-get install -y --no-install-recommends libgtk-3-0 libnss3 libgbm1 "$sound" libxss1 libatk-bridge2.0-0 libxdamage1 libxrandr2 libxcomposite1 libxkbcommon0 libcups2 libdrm2
+ fi
+ touch "$runtime/deps-$VERSION_ID"
+fi
+arch=$(dpkg --print-architecture)
+case "$arch" in amd64) cpu=x64;; arm64) cpu=arm64;; *) echo '不支持的架构';exit 1;; esac
+if ! node -e 'const [major,minor]=process.versions.node.split(".").map(Number);if(major<22||(major===22&&minor<12))process.exit(1)' 2>/dev/null || ! command -v npm >/dev/null; then
+ dist=https://nodejs.org/dist/latest-v22.x
+ curl --retry 3 -fsSL "$dist/SHASUMS256.txt" -o "$work/sums"
+ grep -- "-linux-$cpu.tar.xz$" "$work/sums" >"$work/check"
+ pkg=$(awk '{print $2}' "$work/check")
+ curl --retry 3 -fsSL "$dist/$pkg" -o "$work/$pkg"
+ (cd "$work" && sha256sum -c check)
+ tar xf "$work/$pkg" --strip-components=1 -C "$runtime"
+fi
+chrome=$(command -v chromium || true)
+if [[ -z $chrome ]]; then
+ [[ $arch == amd64 ]] || { echo '请安装原生 Chromium';exit 1; }
+ chrome=$runtime/chrome-linux64/chrome
+ if [[ ! -x $chrome ]];then
+  version=$(curl --retry 3 -fsSL https://googlechromelabs.github.io/chrome-for-testing/LATEST_RELEASE_STABLE)
+  curl --retry 3 -fsSL "https://storage.googleapis.com/chrome-for-testing-public/$version/linux64/chrome-linux64.zip" -o "$work/chrome.zip"
+  unzip -q "$work/chrome.zip" -d "$work"
+  mv "$work/chrome-linux64" "$runtime/"
+ fi
+fi
+id tabstream &>/dev/null || useradd --system --home-dir "$data" --create-home --shell /usr/sbin/nologin tabstream
+install -d -m 700 -o tabstream -g tabstream "$data"
+install -d -m 750 -g tabstream "$etc"
+if [[ ! -s $etc/token ]];then (umask 077;openssl rand -hex 32 >"$etc/token");fi
+chown tabstream:tabstream "$etc/token"
+chmod 600 "$etc/token"
+if [[ ! -f $etc/env ]];then
+ cat >"$etc/env" <<ENV
+HOST=127.0.0.1
+PORT=8787
+CDP_PORT=9222
+DATA_DIR=$data
+TOKEN_FILE=$etc/token
+CHROME=$chrome
+ENV
+fi
+chmod 600 "$etc/env"
+set -a
+. "$etc/env"
+set +a
+mkdir "$work/app"
+cp -r server package.json package-lock.json "$work/app/"
+if [[ -f dist/index.html ]];then
+ cp -r dist "$work/app/"
+ (cd "$work/app" && npm ci --omit=dev --no-fund --no-audit)
+else
+ cp -r index.html tsconfig.json vite.config.ts src public "$work/app/"
+ (cd "$work/app" && npm ci --include=dev --no-fund --no-audit && npm run build && npm prune --omit=dev --no-fund --no-audit)
+fi
+chmod -R u=rwX,go=rX "$work/app"
+nodebin=$(command -v node)
+systemd=false
+if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null;then systemd=true;fi
+old=0
+if $systemd;then
+ old=$(systemctl show -p MainPID --value tabstream 2>/dev/null || true)
+ systemctl stop tabstream 2>/dev/null || true
+elif [[ -s $data/service.pid ]];then
+ old=$(cat "$data/service.pid")
+ if [[ $(readlink "/proc/$old/cwd" || true) == "$root/app" ]];then kill -TERM "$old";fi
+fi
+for i in {1..60};do
+ if ! ss -H -ltn "( sport = :$PORT or sport = :$CDP_PORT )" | grep -q '127.0.0.1:\|0.0.0.0:\|\*:';then break;fi
+ sleep .25
+done
+if ss -H -ltn "( sport = :$PORT or sport = :$CDP_PORT )" | grep -q '127.0.0.1:\|0.0.0.0:\|\*:';then echo '服务或 CDP 端口未释放';exit 1;fi
+rm -rf "$root/previous"
+if [[ -d $root/app ]];then mv "$root/app" "$root/previous";fi
+mv "$work/app" "$root/app"
+cp scripts/uninstall.sh "$root/"
+start=$(date +%s)
+if $systemd;then
+ cat > /etc/systemd/system/tabstream.service <<UNIT
+[Unit]
+Description=Tabstream
+After=network-online.target
+[Service]
+User=tabstream
+Group=tabstream
+EnvironmentFile=$etc/env
+WorkingDirectory=$root/app
+ExecStart=$nodebin server/main.js
+Restart=on-failure
+RestartSec=2
+KillMode=mixed
+TimeoutStopSec=12
+UMask=0077
+[Install]
+WantedBy=multi-user.target
+UNIT
+ systemctl daemon-reload
+ systemctl enable --now tabstream
+ pid=$(systemctl show -p MainPID --value tabstream)
+ if [[ -f $etc/cloudflared.yml ]] && command -v cloudflared >/dev/null;then
+  cat > /etc/systemd/system/tabstream-tunnel.service <<UNIT
+[Unit]
+After=tabstream.service
+[Service]
+ExecStart=$(command -v cloudflared) tunnel --config $etc/cloudflared.yml run
+Restart=always
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now tabstream-tunnel
+ fi
+else
+ cat >"$root/start" <<SCRIPT
+#!/bin/bash
+set -a
+. $etc/env
+cd $root/app
+exec runuser -u tabstream -- sh -c 'echo \$\$ >$data/service.pid; exec $nodebin server/main.js'
+SCRIPT
+ chmod 755 "$root/start"
+ nohup "$root/start" </dev/null >>"$data/service.log" 2>&1 9>&- &
+ if [[ -d /etc/cron.d ]];then echo "@reboot root $root/start" >/etc/cron.d/tabstream;fi
+ sleep 1
+ pid=$(cat "$data/service.pid")
+fi
+[[ $pid != 0 && $pid != "$old" ]]
+for i in {1..80};do
+ if curl -fs --max-time 1 -H @- "http://127.0.0.1:$PORT/api/health" >"$work/health" <<<"Authorization: Bearer $(cat "$TOKEN_FILE")";then break;fi
+ sleep .5
+done
+node -e 'const [file,pid,start]=process.argv.slice(1);const h=JSON.parse(require("fs").readFileSync(file));if(!h.ok||h.pid!==Number(pid)||Date.parse(h.started)<1000*Number(start))process.exit(1);console.log(h)' "$work/health" "$pid" "$start"
+[[ $(curl -so /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/api/health") == 401 ]]
+curl -fsS "http://127.0.0.1:$CDP_PORT/json/version" >/dev/null
+ps -p "$pid" -o pid,lstart,comm
+ss -H -ltnp "( sport = :$PORT or sport = :$CDP_PORT )"
+echo "访问令牌保存在 $TOKEN_FILE"
