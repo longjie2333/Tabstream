@@ -1,5 +1,5 @@
-import ipaddr from 'ipaddr.js'
-import { lookup } from 'node:dns/promises'
+import { blocked, resolveTarget } from './policy.js'
+import { record } from './diagnostics.js'
 import net from 'node:net'
 import http from 'node:http'
 import { timingSafeEqual, createHmac } from 'node:crypto'
@@ -37,10 +37,6 @@ export function auth(token) {
     return Number(expiry) > Date.now() && match(mac, sign(expiry))
   }
 }
-export function blocked() {
-  console.warn('已阻止访问受限地址或协议')
-  throw Object.assign(new Error('已阻止访问内网、元数据地址或非 HTTP(S) 协议'), { status: 403 })
-}
 export function destination(value) {
   return parseAddress(value).url
 }
@@ -55,31 +51,19 @@ export function parseAddress(value) {
     input = 'https://www.bing.com/search?q=' + encodeURIComponent(input)
   }
   const url = new URL(input)
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) blocked()
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) blocked(url)
   return { url: url.href, query }
 }
-export async function resolvePublic(hostname) {
-  const host = hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '')
-  if (/(^|\.)(localhost|local|internal)$/i.test(host)) blocked()
-  const ips = await lookup(host, { all: true, order: 'ipv4first' })
-  for (const { address } of ips) {
-    const ip = ipaddr.process(address)
-    if (
-      ip.range() !== 'unicast' ||
-      (ip.kind() === 'ipv6' && !ip.match(ipaddr.parse('2000::'), 3)) ||
-      address === '168.63.129.16'
-    )
-      blocked()
-  }
-  return ips[0].address
+export function resolvePublic(hostname) {
+  return resolveTarget(new URL('https://' + hostname))
 }
 // Use the checked address for the actual TCP connection, including redirects and subresources.
 export async function proxy() {
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url)
-      if (url.protocol !== 'http:') blocked()
-      const hostname = await resolvePublic(url.hostname)
+      if (url.protocol !== 'http:') blocked(url)
+      const hostname = await resolveTarget(url)
       const headers = { ...req.headers, host: url.host }
       delete headers['proxy-authorization']
       const upstream = http.request(
@@ -97,28 +81,36 @@ export async function proxy() {
         },
       )
       res.on('close', () => upstream.destroy())
-      upstream.on('error', () => res.destroy())
+      upstream.on('error', (error) => {
+        record('连接', url.origin, error.code || '连接失败')
+        res.destroy()
+      })
       req.pipe(upstream)
-    } catch {
-      res.writeHead(403).end('Access denied')
+    } catch (error) {
+      res
+        .writeHead(error.status || 403, { 'Content-Type': 'text/plain; charset=utf-8' })
+        .end(error.status ? error.message : 'Access denied')
     }
   })
   server.on('connect', async (req, socket, head) => {
     socket.on('error', () => socket.destroy())
     try {
       const url = new URL('https://' + req.url)
-      const host = await resolvePublic(url.hostname)
+      const host = await resolveTarget(url)
       if (socket.destroyed) return
       const upstream = net.connect(Number(url.port || 443), host, () => {
         socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
         if (head.length) upstream.write(head)
         socket.pipe(upstream).pipe(socket)
       })
-      upstream.on('error', () => socket.destroy())
+      upstream.on('error', (error) => {
+        record('连接', url.origin, error.code || '连接失败')
+        socket.destroy()
+      })
       upstream.on('close', () => socket.destroy())
       socket.on('close', () => upstream.destroy())
-    } catch {
-      socket.end('HTTP/1.1 403 Forbidden\r\n\r\n')
+    } catch (error) {
+      socket.end(error.status === 502 ? 'HTTP/1.1 502 Bad Gateway\r\n\r\n' : 'HTTP/1.1 403 Forbidden\r\n\r\n')
     }
   })
   await new Promise((ok, fail) => server.once('error', fail).listen(0, '127.0.0.1', ok))

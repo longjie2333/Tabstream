@@ -16,6 +16,7 @@ import {
   RotateCw,
   Search,
   Signal,
+  Activity,
   X,
   ClipboardPaste,
   History,
@@ -46,7 +47,7 @@ import { SettingsRow, SettingsSwitch } from '@/components/ui/settings-row'
 import { SegmentedControl, SegmentedControlItem } from '@/components/ui/segmented-control'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Bookmarks } from './bookmarks'
-import { HistoryList, Downloads, Upload } from './library'
+import { Diagnostics, HistoryList, Downloads, Upload } from './library'
 import { ZoomControl } from '@/components/ui/zoom-control'
 import { KeyValueList, KeyValue } from '@/components/ui/key-value-list'
 import { ErrorState } from '@/components/ui/error-state'
@@ -456,6 +457,9 @@ function App() {
               <MenuAction icon={<History />} onClick={() => show('历史记录')}>
                 历史记录
               </MenuAction>
+              <MenuAction icon={<Activity />} onClick={() => show('访问诊断')}>
+                访问诊断
+              </MenuAction>
               <div className="preferences">
                 <label>传输模式</label>
                 <SegmentedControl
@@ -600,6 +604,9 @@ function App() {
       {state.dialog && !busy && <Question dialog={state.dialog} key={state.dialog.id} send={send} />}
       <Dialog open={panel === '历史记录'} onOpenChange={toggle('历史记录')}>
         <HistoryList items={items} send={send} go={go} busy={busy} />
+      </Dialog>
+      <Dialog open={panel === '访问诊断'} onOpenChange={toggle('访问诊断')}>
+        <Diagnostics />
       </Dialog>
       <Dialog open={panel === '收藏夹'} onOpenChange={toggle('收藏夹')}>
         <DialogContent closeLabel="关闭" className="bookmark-dialog">

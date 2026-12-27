@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto'
 import { Media } from './media.js'
 import { changeBookmarks, restoreBookmarks } from './bookmarks.js'
 import { pageBridge, findText } from './page.js'
-import { parseAddress, resolvePublic, blocked } from './security.js'
+import { parseAddress } from './security.js'
+import { resolveTarget } from './policy.js'
+import { watchNetwork } from './diagnostics.js'
 
 const ignore = () => {}
 const allowed = /^https?:\/\//i
@@ -120,6 +122,7 @@ export class Browser {
         const tab = this.sessions.get(session)
         if (tab) Promise.resolve(fn(tab, m)).catch(ignore)
       })
+    watchNetwork(on)
     cdp.on('Target.targetCreated', ({ targetInfo: t }) => {
       if (t.type !== 'page' || this.tabs.has(t.targetId)) return
       const tab = { id: t.targetId, title: '', url: allowed.test(t.url) ? t.url : '', loading: false }
@@ -185,13 +188,13 @@ export class Browser {
     on('Fetch.requestPaused', async (t, m) => {
       const { requestId, request } = m
       try {
-        const url = new URL(request.url)
-        if (!allowed.test(request.url)) blocked()
-        await resolvePublic(url.hostname)
+        await resolveTarget(new URL(request.url))
       } catch (e) {
         if (m.frameId === t.id) {
           t.error = e.status ? e.message : '无法解析目标地址'
+          t.deniedStatus = e.status
           t.url = request.url
+          t.retry = request.url
           this.publish()
         }
         return t.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' })
@@ -283,6 +286,8 @@ export class Browser {
     this.sessions.set(sessionId, tab)
     await Promise.all([
       tab.send('Page.enable'),
+      tab.send('Network.enable'),
+      tab.send('Inspector.enable'),
       tab.send('Runtime.enable'),
       tab.send('Runtime.addBinding', { name: 'tabstreamEvent' }),
       tab.send('Page.setInterceptFileChooserDialog', { enabled: true }),
@@ -373,16 +378,21 @@ export class Browser {
     const seq = (tab.navigation = (tab.navigation || 0) + 1)
     try {
       const { url, query } = parseAddress(value)
-      await resolvePublic(new URL(url).hostname)
+      await resolveTarget(new URL(url))
       if (seq !== tab.navigation || !this.tabs.has(tab.id)) return
       tab.retry = ''
+      tab.deniedStatus = undefined
       tab.error = ''
       tab.loading = true
       tab.url = url
       tab.query = query || restoredQuery
       this.publish()
       const { errorText } = await tab.send('Page.navigate', { url })
-      if (errorText && errorText !== 'net::ERR_ABORTED') throw new Error('无法打开页面 · ' + errorText)
+      if (errorText && errorText !== 'net::ERR_ABORTED') {
+        if (tab.error && tab.deniedStatus && tab.navigation === seq)
+          throw Object.assign(new Error(tab.error), { status: tab.deniedStatus })
+        throw new Error('无法打开页面 · ' + errorText)
+      }
     } catch (e) {
       if (tab.navigation === seq) {
         tab.loading = false

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Download, FileText, Globe2, Search, Trash2, X } from 'lucide-react'
+import { Download, FileText, Globe2, RefreshCw, Search, Trash2, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
 import { Input } from '@/components/ui/input'
@@ -23,6 +23,88 @@ function dayName(timestamp: number) {
   if (day.format(timestamp) === day.format(today)) return '今天'
   today.setDate(today.getDate() - 1)
   return day.format(timestamp) === day.format(today) ? '昨天' : day.format(timestamp)
+}
+type Diagnostic = {
+  time: number
+  kind: string
+  origin?: string
+  message: string
+  rule?: string
+  address?: string
+  ray?: string
+  count: number
+}
+export function Diagnostics() {
+  const [data, setData] = useState<{
+    display: string
+    product: string
+    storage?: { cookies: boolean; local: boolean }
+    events: Diagnostic[]
+  }>()
+  const [revision, refresh] = useState(0)
+  const [status, setStatus] = useState('加载中…')
+  useEffect(() => {
+    const controller = new AbortController()
+    setStatus('加载中…')
+    fetch('/api/diagnostics', { signal: controller.signal })
+      .then((res) => {
+        if (!res.ok) throw new Error()
+        return res.json()
+      })
+      .then((result) => {
+        setData(result)
+        setStatus(result.events.length ? '' : '暂无访问事件')
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setStatus('获取诊断失败，请刷新重试')
+      })
+    return () => controller.abort()
+  }, [revision])
+  return (
+    <DialogContent closeLabel="关闭" className="history-dialog">
+      <DialogHeader>
+        <DialogTitle>访问诊断</DialogTitle>
+      </DialogHeader>
+      <div className="history-actions">
+        <div className="flex-1 text-xs text-fg-3">
+          {data && data.product + ' · ' + data.display}
+          {data?.storage && (
+            <p>
+              当前页 Cookie {data.storage.cookies ? '已启用' : '已禁用'} · 本地存储
+              {data.storage.local ? '可读' : '不可读'}
+            </p>
+          )}
+        </div>
+        <IconButton label="刷新诊断" onClick={() => refresh((n) => n + 1)}>
+          <RefreshCw />
+        </IconButton>
+      </div>
+      <DialogBody>
+        {status && (
+          <p role="status" className="py-3 text-sm text-fg-3">
+            {status}
+          </p>
+        )}
+        {data?.events.map((event, index) => (
+          <div className="py-2 text-sm break-all border-b border-line-2 last:border-0" key={index}>
+            <div className="flex items-baseline gap-2">
+              <strong className="shrink-0 font-medium">{event.kind}</strong>
+              <span>{event.origin}</span>
+              <time className="ml-auto shrink-0 text-xs tabular-nums text-fg-3">
+                {new Date(event.time).toLocaleTimeString('zh-CN', { hour12: false })}
+              </time>
+            </div>
+            <div className="text-fg-3">
+              {[event.rule, event.message].filter(Boolean).join(' · ')}
+              {event.count > 1 && ' ×' + event.count}
+            </div>
+            {event.ray && <div className="text-xs text-fg-3">Ray ID {event.ray}</div>}
+            {event.address && <div className="text-xs text-fg-3">{event.address}</div>}
+          </div>
+        ))}
+      </DialogBody>
+    </DialogContent>
+  )
 }
 export function HistoryList({
   items,

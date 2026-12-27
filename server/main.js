@@ -18,7 +18,9 @@ import { homedir } from 'node:os'
 import { WebSocketServer } from 'ws'
 import { Protocol } from './cdp.js'
 import { Browser } from './browser.js'
-import { auth, resolvePublic, blocked } from './security.js'
+import { auth } from './security.js'
+import { resolveTarget } from './policy.js'
+import { events } from './diagnostics.js'
 
 process.umask(0o077)
 const dir = resolve(process.env.DATA_DIR || join(homedir(), '.local/share/tabstream'))
@@ -67,8 +69,7 @@ async function body(req) {
 }
 async function external(input) {
   const url = new URL(input)
-  if (!['https:', 'http:'].includes(url.protocol)) blocked()
-  const ip = await resolvePublic(url.hostname)
+  const ip = await resolveTarget(url)
   const client = url.protocol === 'https:' ? https : http
   return new Promise((ok, fail) => {
     const get = client.get(
@@ -135,9 +136,30 @@ async function route(req, res) {
     return sendFile(res, 'dist/index.html', valid ? 200 : 401)
   }
   if (!valid) return json(res, { error: '请使用访问令牌登录' }, 401)
+  if (path === '/api/diagnostics') {
+    const { product } = await cdp.send('Browser.getVersion')
+    const page = browser.active
+    let storage
+    if (page?.url && !page.error) {
+      const { result } = await page
+        .send('Runtime.evaluate', {
+          expression: `(() => {
+          let local = false
+          try { local = window.localStorage.length >= 0 } catch {}
+          return [navigator.cookieEnabled === true, local]
+        })()`,
+          returnByValue: true,
+          timeout: 500,
+        })
+        .catch(() => ({}))
+      if (result?.value?.length === 2)
+        storage = { cookies: result.value[0] === true, local: result.value[1] === true }
+    }
+    return json(res, { display: cdp.display, product, storage, events })
+  }
   if (path === '/api/health') {
     const { product } = await cdp.send('Browser.getVersion')
-    return json(res, { ok: true, cdp: product, pid: process.pid, started })
+    return json(res, { ok: true, cdp: product, display: cdp.display, pid: process.pid, started })
   }
   if (path === '/api/tabs') return json(res, browser.state())
   if (path === '/api/screenshot') {

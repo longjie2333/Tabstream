@@ -11,11 +11,13 @@ export class Protocol extends EventEmitter {
     const proxyPort = await proxy()
     const endpoint = 'http://127.0.0.1:' + port + '/json/version'
     if (await fetch(endpoint).catch(() => null)) throw new Error('CDP 端口已被占用')
+    const chrome = process.env.CHROME || 'chromium'
+    const xvfb = process.platform === 'linux'
+    this.display = xvfb ? 'Xvfb' : 'Native'
     const child = spawn(
-      process.env.CHROME || 'chromium',
+      xvfb ? 'xvfb-run' : chrome,
       [
-        '--headless',
-        '--disable-gpu',
+        ...(xvfb ? ['-a', '-s', '-screen 0 1920x1080x24', chrome, '--ozone-platform=x11'] : []),
         '--disable-dev-shm-usage',
         '--no-first-run',
         '--no-default-browser-check',
@@ -33,9 +35,34 @@ export class Protocol extends EventEmitter {
         '--password-store=basic',
         'about:blank',
       ],
-      { stdio: 'ignore' },
+      { stdio: 'ignore', detached: xvfb },
     )
-    child.once('exit', () => process.exit(this.closing ? 0 : 1))
+    // xvfb-run owns both the X server and Chrome. Stop the entire group on startup/CDP failures.
+    const stop = () => {
+      if (!child.pid || child.exitCode !== null || child.signalCode) return
+      if (!xvfb) return child.kill()
+      try {
+        process.kill(-child.pid, 'SIGTERM')
+      } catch (error) {
+        if (error.code !== 'ESRCH') throw error
+      }
+    }
+    process.once('exit', stop)
+    child.once('exit', async (code, signal) => {
+      if (!this.closing) console.error('浏览器意外退出', this.display, signal || code)
+      // xvfb-run sends SIGTERM without waiting. Let Xvfb remove its socket and lock
+      // before systemd KillMode=mixed kills the remaining service processes.
+      for (let i = 0; xvfb && i < 40; i++) {
+        try {
+          process.kill(-child.pid, 0)
+        } catch {
+          break
+        }
+        await wait(25)
+      }
+      process.exit(this.closing ? 0 : 1)
+    })
+    await once(child, 'spawn')
     for (let i = 0; i < 120; i++) {
       const info = await fetch(endpoint)
         .then((r) => r.json())
@@ -55,13 +82,13 @@ export class Protocol extends EventEmitter {
         await once(this.ws, 'open')
         this.ws.on('error', () => this.ws.terminate())
         this.ws.once('close', () => {
-          if (!this.closing) child.kill()
+          if (!this.closing) stop()
         })
         return
       }
       await wait(100)
     }
-    child.kill()
+    stop()
     throw new Error('Chromium 启动超时')
   }
   send(method, params = {}, sessionId) {

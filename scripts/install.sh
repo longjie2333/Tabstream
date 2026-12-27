@@ -15,6 +15,10 @@ flock -n 9 || { echo '安装已在运行'; exit 1; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 . /etc/os-release
+if ! command -v xvfb-run >/dev/null || ! command -v xauth >/dev/null || ! command -v Xvfb >/dev/null;then
+ apt-get update -qq
+ apt-get install -y --no-install-recommends xvfb xauth
+fi
 if [[ ! -e $runtime/deps-$VERSION_ID ]]; then
  apt-get update -qq
  apt-get install -y --no-install-recommends curl openssl ca-certificates xz-utils ffmpeg fonts-liberation fonts-noto-cjk fonts-dejavu-core iproute2 unzip
@@ -67,6 +71,8 @@ CHROME=$chrome
 ENV
 fi
 chmod 600 "$etc/env"
+if [[ ! -e $etc/access.json ]];then install -m 640 -g tabstream server/access.json "$etc/access.json";fi
+if ! grep -q '^ACCESS_POLICY=' "$etc/env";then echo "ACCESS_POLICY=$etc/access.json" >>"$etc/env";fi
 set -a
 . "$etc/env"
 set +a
@@ -80,6 +86,8 @@ else
  (cd "$work/app" && npm ci --include=dev --no-fund --no-audit && npm run build && npm prune --omit=dev --no-fund --no-audit)
 fi
 chmod -R u=rwX,go=rX "$work/app"
+runuser -u tabstream -- test -r "$ACCESS_POLICY"
+node "$work/app/server/policy.js"
 nodebin=$(command -v node)
 systemd=false
 if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null;then systemd=true;fi

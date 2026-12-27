@@ -1,6 +1,6 @@
 # Tabstream
 
-单实例远程 Chromium。Node.js 通过 CDP 控制页面，前端通过 WebSocket 接收当前标签的画面。支持 H.264 和 JPEG，自动模式会检查 WebCodecs 能力。
+单实例远程 Chromium。Linux 下由 `xvfb-run` 为有头 Chromium 自动分配独立的 X11 显示器和 Xauthority，屏幕为 1920 × 1080、24 位色，仅监听本机 Unix 套接字。Node.js 通过 CDP 控制页面，前端通过 WebSocket 接收当前标签的画面。网页视口随客户端尺寸和缩放调整。支持 H.264 和 JPEG，自动模式会检查 WebCodecs 能力。
 
 ## 安装与升级
 
@@ -18,6 +18,60 @@ sudo cat /etc/tabstream/token
 
 卸载执行 `sudo bash /opt/tabstream/uninstall.sh`。配置、令牌、Profile、会话和传输文件保留在配置与数据目录。
 
+## 访问策略
+
+安装和升级时，脚本在 `/etc/tabstream/env` 中设置 `ACCESS_POLICY=/etc/tabstream/access.json`，已有配置会保留。直接运行时默认读取 `server/access.json`。默认策略允许公网 HTTP、HTTPS，拒绝内网及保留地址。以下示例仅允许通过指定域名和端口访问一个内部网段，同时限制部分公网访问。
+
+```json
+{
+  "defaultAction": "allow",
+  "rules": [
+    {
+      "name": "内部文档",
+      "domains": ["docs.example.internal"],
+      "networks": ["10.20.4.0/24", "fd12:3456::/48"],
+      "protocols": ["https"],
+      "ports": [443, "8443-8445"],
+      "action": "allow",
+      "message": "内部文档访问已放行"
+    },
+    {
+      "name": "限制站点",
+      "domains": ["example.net", "*.example.net"],
+      "action": "deny",
+      "message": "该站点已被管理员停用"
+    },
+    {
+      "name": "限制地址",
+      "networks": ["192.0.2.10-192.0.2.30", "2001:db8::8"],
+      "action": "deny",
+      "message": "目标地址位于受限范围"
+    },
+    {
+      "name": "仅 HTTPS",
+      "protocols": ["http"],
+      "action": "deny",
+      "message": "请使用 HTTPS 访问"
+    }
+  ]
+}
+```
+
+- 每条规则需要唯一的 `name`、`action` 和至少一个匹配条件。不同条件同时满足，同一数组任一项满足。按顺序取首个命中项，未命中时使用 `defaultAction` 和可选的 `defaultMessage`。将默认动作设为 `deny` 可以只放行指定站点及其资源域名。
+- `domains` 支持精确域名和 `*.example.org` 形式的各级子域，根域需单列。`networks` 接受 IPv4、IPv6、CIDR 和同族闭区间。IPv4 映射地址按 IPv4 匹配。`ports` 接受整数和闭区间字符串。`protocols` 支持 `http`、`https`，代理将 CONNECT 隧道按 HTTPS 处理。
+- 每个 DNS 结果都要通过校验，代理使用已校验的地址连接。RFC 1918 私网、IPv6 ULA 和 `.local`、`.internal` 域名需要显式匹配带 `networks` 的允许规则。回环、链路本地、云元数据和其他保留地址仍受内置保护。
+- 访问策略覆盖页面导航、重定向、通过代理建立的资源连接、图标及搜索建议。拒绝时主页面显示 `message`，子资源拒绝及带提示的放行记录在“菜单 → 访问诊断”。
+
+修改后先用服务账号校验文件，再重启。配置无效时服务启动会失败。安装脚本在停止旧实例前执行校验。
+
+```bash
+sudo -u tabstream env ACCESS_POLICY=/etc/tabstream/access.json /opt/tabstream/runtime/bin/node /opt/tabstream/app/server/policy.js && sudo systemctl restart tabstream
+```
+
+## 访问诊断
+
+打开“菜单 → 访问诊断”查看浏览器版本、显示环境、当前页 Cookie 开关和本地存储可读性。点击刷新读取最新数据。诊断记录覆盖全部标签，包含策略命中、被拒绝的解析地址、DNS、连接及 TLS 错误、脚本异常、HTTP 错误、网站验证及可用的 Ray ID。近两秒内连续重复的事件合并计数。仅在内存中保留最近 100 条，重启清空。网址仅记录来源，省略路径、查询、Cookie 和请求正文。
+
 ## 界面
 
 - 单击标签切换页面。当前标签展开显示连接状态和网址或搜索词。通过地址栏或首页搜索后，再次单击当前标签或按 Ctrl+L 可直接编辑原搜索词。直接打开链接时显示完整网址。按 Enter 前往，按 Esc 或移开焦点取消编辑。双击顶部空白处会新建标签并聚焦输入框。
@@ -33,7 +87,8 @@ sudo cat /etc/tabstream/token
 
 | 请求 | 用途 |
 | --- | --- |
-| `GET /api/health` | 返回 ok、cdp、pid 和 started |
+| `GET /api/health` | 返回 ok、cdp、display、pid 和 started |
+| `GET /api/diagnostics` | 获取浏览器、当前页存储状态和最近访问事件 |
 | `GET /api/tabs` | 获取标签、活动 ID、下载和待处理弹窗 |
 | `GET /api/screenshot` | 活动页面 PNG |
 | `POST /api/lease` | 发送 `{}` 获取 lease，后续控制请求携带 `X-Lease: <lease>` |
@@ -59,7 +114,7 @@ sudo cat /etc/tabstream/token
 
 ## 开发与验收
 
-本地构建需要 Node.js 22.12+。在 Linux 上启动还需要 Chromium 和带 libx264 的 FFmpeg。请以普通用户运行 `npm start`。
+本地构建需要 Node.js 22.12+。在 Linux 上启动还需要 Chromium、xvfb、xauth 和带 libx264 的 FFmpeg。请以普通用户运行 `npm start`。
 
 ```bash
 npm ci

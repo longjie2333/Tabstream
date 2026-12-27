@@ -96,7 +96,7 @@ const pixel = () => frame.evaluate((c) => Array.from(c.getContext('2d').getImage
 const red = async (value) =>
   until(async () => Math.abs((await pixel())[0] - value) < 8, 'frame color ' + value)
 try {
-  for (const path of ['/', '/api/health', '/api/tabs', '/api/download/0', '/api/upload'])
+  for (const path of ['/', '/api/health', '/api/diagnostics', '/api/tabs', '/api/download/0', '/api/upload'])
     assert.equal((await fetch(base + path)).status, 401)
   const res = await page
     .goto(base + '/?token=' + token, { timeout: 45000, waitUntil: 'domcontentloaded' })
@@ -149,6 +149,7 @@ try {
     '新建标签页',
     '进入全屏',
     '历史记录',
+    '访问诊断',
   ])
   await click('提高画质')
   await btn('画质 85%').waitFor()
@@ -172,6 +173,11 @@ try {
   await click('接管')
   await btn('接管').waitFor({ state: 'hidden' })
   await until(async () => (await page.getByRole('tab').count()) === 1, 'one tab')
+  await menu('访问诊断')
+  await page.getByText(/Chrome.*Xvfb/).waitFor()
+  await click('刷新诊断')
+  await page.keyboard.press('Escape')
+  await btn('刷新诊断').waitFor({ state: 'hidden' })
   await page.locator('.tab-region').dblclick({ position: { x: 810, y: 15 } })
   await active.locator('input:read-write').waitFor()
   assert.equal(await page.getByRole('tab').count(), 2)
@@ -288,6 +294,8 @@ try {
     body: JSON.stringify({ type: 'navigate', url: 'http://169.254.169.254/' }),
   })
   assert.equal(denied.status, 403)
+  const diagnostics = await api('diagnostics')
+  assert.ok(diagnostics.events.some((event) => event.kind === '拒绝' && event.origin === 'http://169.254.169.254'))
   await action({ type: 'navigate', url: 'https://example.org/?test=1' })
   const ids = [id]
   for (let i = 2; i <= 10; i++)
