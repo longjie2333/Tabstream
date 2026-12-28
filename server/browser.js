@@ -6,6 +6,7 @@ import { pageBridge, findText } from './page.js'
 import { parseAddress } from './security.js'
 import { resolveTarget } from './policy.js'
 import { watchNetwork } from './diagnostics.js'
+import { WebAuthn } from './webauthn.js'
 
 const ignore = () => {}
 const allowed = /^https?:\/\//i
@@ -52,6 +53,7 @@ export class Browser {
   constructor(cdp, dir) {
     this.cdp = cdp
     this.dir = dir
+    this.webAuthn = new WebAuthn(this)
   }
   broadcast(m) {
     for (const client of this.clients) client.send(JSON.stringify(m))
@@ -78,11 +80,13 @@ export class Browser {
       height,
       zoom,
       agent: !!this.lease,
+      webAuthn: !!this.webAuthn.session,
       dialog: this.dialogs[0]?.view,
       downloads: [...this.downloads.values()].reverse(),
     }
   }
   publish() {
+    this.webAuthn.checkPage()
     if (this.starting || this.cdp.closing || !this.tabs.has(this.active?.id)) return
     this.broadcast(this.state())
     clearTimeout(this.saveTimer)
@@ -359,6 +363,7 @@ export class Browser {
     if (!t) return
     const index = [...this.tabs.keys()].indexOf(id)
     this.tabs.delete(id)
+    this.webAuthn.checkPage()
     this.sessions.delete(t.session)
     this.dialogs = this.dialogs.filter((d) => d.tab !== t)
     if (!this.tabs.size) {

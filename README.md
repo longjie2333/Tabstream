@@ -81,6 +81,14 @@ sudo -u tabstream env ACCESS_POLICY=/etc/tabstream/access.json /opt/tabstream/ru
 - “下载”列出下载任务。已完成的下载随会话保存，点击文件可保存到本机。删除下载会取消进行中的任务并删除服务器上的文件。
 - 在“收藏夹”中收藏或取消收藏当前页，Ctrl+D 可直接收藏。进入文件夹后可继续新建子文件夹。拖动收藏或文件夹可排序，拖到文件夹中央可移入，拖到返回按钮可移出。聚焦拖动手柄后可用上下键排序。编辑时可更改名称、网址和所在文件夹。搜索覆盖全部层级，收藏独立于历史记录保存在服务端。
 
+## 本机通行密钥
+
+通过 HTTPS 访问 Tabstream，在“菜单 → 本机通行密钥”打开开关，再到远程网站点击“使用通行密钥登录”或“创建通行密钥”。本机浏览器会根据网站要求和设备能力提供已保存的 Passkey、Windows Hello（指纹、人脸或 PIN）或 USB FIDO2 安全密钥。开关默认关闭，按本机浏览器保存。私钥和生物特征保留在本机或认证器中。
+
+- 服务端使用支持加载解压扩展的 Chromium 或 Chrome for Testing。安装脚本随服务部署 `server/webauthn`，启动时自动加载，电脑端无需安装扩展。升级前执行 `npm run build` 更新已有前端产物。
+- 本机使用支持 WebAuthn 远程桌面的受管 Chrome 或 Edge。管理员需将 **Tabstream 自身的完整 HTTPS 来源**（如 `https://tabs.example.com`，非默认端口也要写入）加入 `WebAuthenticationRemoteDesktopAllowedOrigins` 列表，只授权信任的实例。策略不接受通配符。重启浏览器后，在 `chrome://policy` 或 `edge://policy` 核对策略是否已生效。Edge 桌面版要求 137 及以上，策略仅适用于符合组织关联要求的用户。个人浏览器可能无法启用。[Chrome 策略说明](https://chromeenterprise.google/policies/#WebAuthenticationRemoteDesktopAllowedOrigins) · [Edge 策略说明](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-browser-policies/webauthenticationremotedesktopallowedorigins)
+- 请求仅发给当前持有控制权的客户端，要求远程 HTTPS 网页的来源与活动标签一致。跨源嵌入页面和登录框自动建议（conditional UI）暂不支持。切换标签、载入新文档、断开连接、移交控制权或 Agent 接管时会取消进行中的验证。
+
 ## Agent API
 
 所有请求使用 `Authorization: Bearer <令牌>` 或登录 Cookie。JSON 请求使用 `Content-Type: application/json`。

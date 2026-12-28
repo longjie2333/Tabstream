@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
 import { setTimeout as wait } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
 import WebSocket from 'ws'
 import { proxy } from './security.js'
 
@@ -12,6 +13,7 @@ export class Protocol extends EventEmitter {
     const endpoint = 'http://127.0.0.1:' + port + '/json/version'
     if (await fetch(endpoint).catch(() => null)) throw new Error('CDP 端口已被占用')
     const chrome = process.env.CHROME || 'chromium'
+    const extension = fileURLToPath(new URL('./webauthn', import.meta.url))
     const xvfb = process.platform === 'linux'
     this.display = xvfb ? 'Xvfb' : 'Native'
     const child = spawn(
@@ -24,7 +26,8 @@ export class Protocol extends EventEmitter {
         '--disable-background-networking',
         '--disable-sync',
         '--disable-quic',
-        '--disable-extensions',
+        '--disable-extensions-except=' + extension,
+        '--load-extension=' + extension,
         '--disable-session-crashed-bubble',
         '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
         '--proxy-server=http://127.0.0.1:' + proxyPort,

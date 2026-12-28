@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Receiver, initial, type Prefs, type Visit, type BookmarkItem, type Send } from './stream'
 import { bindInput } from './input'
+import { Passkeys, passkeySupport } from './webauthn'
 import { createToastManager } from '@/components/ui/toast'
 
 export const notifications = createToastManager()
@@ -29,8 +30,13 @@ export function useSession(openFiles: (target: FileTarget) => void) {
     quality: 76,
     zoom: 100,
     predict: true,
+    passkeys: false,
     ...JSON.parse(localStorage.prefs || '{}'),
   }))
+  const [passkeys] = useState(() => new Passkeys())
+  const [localIssue] = useState(passkeySupport)
+  const passkeyIssue = localIssue || (!state.webAuthn ? '远程通行密钥扩展不可用' : '')
+  const enabled = prefs.passkeys && !passkeyIssue && owned && !state.agent && status === 'ready'
   const [result, match] = useState({ index: 0, count: 0, query: '' })
   const [selected, select] = useState('')
   const pending = useRef<{ seq: number; id: string } | null>(null),
@@ -70,7 +76,7 @@ export function useSession(openFiles: (target: FileTarget) => void) {
     settings.current = next
     save(next)
     localStorage.prefs = JSON.stringify(next)
-    if (patch.predict === undefined) configure.current()
+    if (patch.predict === undefined && patch.passkeys === undefined) configure.current()
   }
   const zoom = (n: number) => adjust({ zoom: Math.min(200, Math.max(50, Math.round(n))) })
   async function dropFiles(files: File[]) {
@@ -87,6 +93,23 @@ export function useSession(openFiles: (target: FileTarget) => void) {
       tell('请先在远程页面选择文件上传框')
     }
   }
+  useEffect(() => {
+    if (!enabled) return
+    const socket = ws.current!
+    let disposed = false
+    PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
+      .catch(() => false)
+      .then((platform) => {
+        if (!disposed && socket.readyState === WebSocket.OPEN)
+          socket.send(JSON.stringify({ type: 'passkeyConfig', enabled: true, platform }))
+      })
+    return () => {
+      disposed = true
+      passkeys.cancel()
+      if (socket.readyState === WebSocket.OPEN)
+        socket.send(JSON.stringify({ type: 'passkeyConfig', enabled: false }))
+    }
+  }, [enabled, passkeys])
   useEffect(() => {
     let timer = 0,
       resize = 0,
@@ -159,6 +182,7 @@ export function useSession(openFiles: (target: FileTarget) => void) {
       }
       socket.onclose = () => {
         if (disposed || socket !== ws.current) return
+        passkeys.cancel()
         change('offline')
         receive.reset(-1)
         timer = window.setTimeout(connect, 1100)
@@ -188,6 +212,7 @@ export function useSession(openFiles: (target: FileTarget) => void) {
             connected = true
             break
           case 'control':
+            if (!m.owned) passkeys.cancel()
             own(m.owned)
             select('')
             pending.current = null
@@ -227,6 +252,18 @@ export function useSession(openFiles: (target: FileTarget) => void) {
             receive.offset = m.server - m.time - receive.rtt / 2
             break
           }
+          case 'passkey':
+            await passkeys.handle(
+              socket,
+              m,
+              remote.current,
+              settings.current.passkeys && !localIssue && !pending.current,
+              tell,
+            )
+            break
+          case 'passkeyCancel':
+            passkeys.cancel(m.id)
+            break
           case 'file':
             if (!remote.current.agent) openFiles(m)
             break
@@ -249,6 +286,7 @@ export function useSession(openFiles: (target: FileTarget) => void) {
       }
     }
     retry.current = () => {
+      passkeys.cancel()
       ws.current?.close()
       ws.current = null
       connect()
@@ -281,6 +319,7 @@ export function useSession(openFiles: (target: FileTarget) => void) {
     owned,
     items,
     prefs,
+    passkeyIssue,
     adjust,
     send,
     zoom,

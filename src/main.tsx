@@ -148,6 +148,7 @@ function App() {
     stats,
     items,
     prefs,
+    passkeyIssue,
     adjust,
     owned,
     send,
@@ -514,6 +515,16 @@ function App() {
                   <SettingsSwitch
                     checked={prefs.predict}
                     onCheckedChange={(predict) => adjust({ predict })}
+                  />
+                </SettingsRow>
+                <SettingsRow
+                  label="本机通行密钥"
+                  disabled={!!passkeyIssue || busy}
+                  description={passkeyIssue || undefined}
+                >
+                  <SettingsSwitch
+                    checked={prefs.passkeys && !passkeyIssue}
+                    onCheckedChange={(passkeys) => adjust({ passkeys })}
                   />
                 </SettingsRow>
               </div>

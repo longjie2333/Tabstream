@@ -21,11 +21,12 @@ export type State = {
   generation: number
   mode: string
   agent: boolean
+  webAuthn: boolean
   dialog?: Prompt
   downloads: { name: string; guid: string; state: string; receivedBytes: number; totalBytes: number }[]
 }
 export type Send = (type: string, data?: Record<string, unknown>) => void
-export type Prefs = { mode: string; zoom: number; quality: number; predict: boolean }
+export type Prefs = { mode: string; zoom: number; quality: number; predict: boolean; passkeys: boolean }
 export const initial: State = {
   active: '',
   tabs: [],
@@ -35,6 +36,7 @@ export const initial: State = {
   generation: 0,
   mode: 'jpeg',
   agent: false,
+  webAuthn: false,
   downloads: [],
 }
 export class Receiver {

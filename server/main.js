@@ -98,12 +98,16 @@ async function external(input) {
   })
 }
 let leaseTimer, controller
+function updateWebAuthn() {
+  browser.webAuthn.setController(!browser.lease && controller?.passkeys ? controller : undefined)
+}
 browser.onFile = (message) => {
   if (!browser.lease) controller?.send(JSON.stringify(message))
 }
 function setLease(value) {
   clearTimeout(leaseTimer)
   browser.lease = value
+  updateWebAuthn()
   if (value) leaseTimer = setTimeout(() => setLease(null), 60000)
   browser.publish()
 }
@@ -280,16 +284,17 @@ server.on('upgrade', (req, socket, head) => {
       (req.headers.origin || url.searchParams.has('token') || req.headers.authorization) &&
       authorized(req)
     )
-      return wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws))
+      return wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req))
   } catch {}
   socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n')
 })
 function control(ws) {
   controller = ws
+  updateWebAuthn()
   for (const c of browser.clients) c.send(JSON.stringify({ type: 'control', owned: c === ws }))
   if (ws?.config) browser.media.configure(ws.config)
 }
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
   ws.clientId = randomUUID()
   ws.inFlight = []
   ws.pendingBytes = 0
@@ -318,6 +323,12 @@ wss.on('connection', (ws) => {
       m = JSON.parse(data)
       if (m.type === 'received') return browser.media.received(ws)
       if (m.type === 'ping') return send({ type: 'pong', time: m.time, server: Date.now() })
+      if (m.type === 'passkeyConfig') {
+        ws.passkeys = m.enabled === true && req.headers.origin?.startsWith('https://')
+        ws.platform = m.platform === true
+        updateWebAuthn()
+        return
+      }
       if (m.type === 'takeover') {
         control(ws)
         setLease(null)
@@ -330,6 +341,7 @@ wss.on('connection', (ws) => {
         return
       }
       if (controller !== ws || browser.lease) return
+      if (m.type === 'passkeyResult') return browser.webAuthn.answer(ws, m)
       const result = await browser.action(m)
       if (m.type === 'copy' || m.type === 'find') send({ type: m.type, query: m.query, ...result })
     } catch (e) {

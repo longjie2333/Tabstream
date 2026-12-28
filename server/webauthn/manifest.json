@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "Tabstream WebAuthn",
+  "version": "1.0.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAm0xijhXfNalkYSlV1Nv2eCe3FogO+OfThleqG11O3g2F4nCwZNaTjKj329Em5xuOeGahZ1Ot0K4di+f4KHHrNwl+02AEv21DpBiqUPWyEr6GZyH13jeu4JYgQGoI2gwKtAY1H43wRVPNhNSUTeTBUoVB8Yo8WnUgM/33Vo18bcvWYqy5xGg2ZLiNc3knzqAgHiAMzeAEZH/bc993cmrkrqVgWhcxcKx2ROHxKuLRr0NPnoRN3YxA8DO+NV4g93dYyIuT4lVjdUGaXmlXJmdHdKMRQT4tVDSmnWpvXYLAIDyoJwZmF1VHF1+w7CrvOXX01uevJVpG/pYZJheIfPk8+wIDAQAB",
+  "permissions": ["webAuthenticationProxy"],
+  "background": { "service_worker": "proxy.js" }
+}
