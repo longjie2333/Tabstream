@@ -144,7 +144,7 @@ test('frame window also limits unacknowledged media behind a forwarding proxy', 
   peer.inFlight.push(1, 1, 1, 1, 1)
   assert.ok(congested(peer))
 })
-test('JPEG keeps the capture settings and delivers the latest frame independently per viewer', async (t) => {
+function mediaFixture(t) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 })
   const captures = []
   const active = {
@@ -164,10 +164,16 @@ test('JPEG keeps the capture settings and delivers the latest frame independentl
       this.frames.push(bytes.subarray(13).toString())
     },
   })
+  const clients = new Set()
+  const media = new Media({ active, clients, publish() {} })
+  const frame = (text) => media.frame(active, { data: Buffer.from(text).toString('base64'), metadata: {} })
+  return { media, frame, captures, clients, viewer }
+}
+test('JPEG keeps the capture settings and delivers the latest frame independently per viewer', async (t) => {
+  const { media, frame, captures, clients, viewer } = mediaFixture(t)
   const fast = viewer(),
     slow = viewer()
-  const media = new Media({ active, clients: new Set([fast, slow]), publish() {} })
-  const frame = (text) => media.frame(active, { data: Buffer.from(text).toString('base64'), metadata: {} })
+  clients.add(fast).add(slow)
   await media.configure({ mode: 'jpeg', width: 1280, height: 720, quality: 85, zoom: 100 })
   const large = 'x'.repeat(100000)
   frame(large)
@@ -192,6 +198,52 @@ test('JPEG keeps the capture settings and delivers the latest frame independentl
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(captures.at(-1).quality, 85)
   assert.deepEqual(slow.frames, [large, 'final', 'fallback'])
+})
+test('H.264 keeps capture quality and encodes the final change after congestion clears', async (t) => {
+  const { media, frame, captures, clients, viewer } = mediaFixture(t)
+  const peer = viewer()
+  clients.add(peer)
+  peer.pendingBytes = 100000
+  peer.inFlight.push(100000)
+  const encoded = []
+  t.mock.method(media, 'startEncoder', () => {
+    media.encoder = {
+      write(data, time) {
+        encoded.push([data.toString(), time])
+        media.encoding = false
+      },
+      close() {},
+    }
+  })
+  await media.configure({ mode: 'auto', h264: true, width: 1280, height: 720, quality: 76, zoom: 100 })
+  frame('scrolling')
+  t.mock.timers.tick(800)
+  frame('latest')
+  t.mock.timers.tick(1000)
+  assert.equal(media.generation, 1)
+  assert.deepEqual(encoded, [])
+  media.received(peer)
+  frame('intermediate')
+  t.mock.timers.tick(10)
+  frame('final')
+  t.mock.timers.tick(1000)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(encoded, [
+    ['latest', 10800],
+    ['final', 11810],
+  ])
+  assert.deepEqual(captures, [
+    { format: 'jpeg', quality: 76, maxWidth: 1280, maxHeight: 720, everyNthFrame: 1 },
+  ])
+
+  peer.bufferedAmount = 300000
+  frame('old tab')
+  await media.restart()
+  peer.bufferedAmount = 0
+  t.mock.timers.tick(200)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(captures.at(-1).quality, 76)
+  assert.deepEqual(encoded.slice(2), [['fallback', 13010]])
 })
 test('installer syntax', { skip: process.platform === 'win32' }, () => {
   for (const script of ['scripts/install.sh', 'scripts/uninstall.sh', 'tests/install.sh']) {

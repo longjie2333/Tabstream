@@ -14,8 +14,7 @@ export function packet(generation, time, data, flags) {
 export class Encoder {
   buffer = Buffer.alloc(0)
   first = true
-  times = []
-  constructor(emit, fail) {
+  constructor(emit, fail, quality = 76) {
     const proc = (this.proc = spawn(
       'ffmpeg',
       [
@@ -28,8 +27,8 @@ export class Encoder {
         '-threads',
         '1',
         '-f',
-        'mjpeg',
-        '-framerate',
+        'mpjpeg',
+        '-r',
         '30',
         '-i',
         'pipe:0',
@@ -48,12 +47,11 @@ export class Encoder {
         'baseline',
         '-level',
         '3.1',
-        '-crf',
-        '24',
-        '-maxrate',
-        '2600k',
-        '-bufsize',
-        '1000k',
+        // Use the same quantizer for key and predicted frames, even during fast scrolls.
+        '-qp',
+        String(14 + Math.round((95 - quality) / 5)),
+        '-x264-params',
+        'ipratio=1.0',
         '-g',
         '45',
         '-flush_packets',
@@ -64,15 +62,15 @@ export class Encoder {
       ],
       { stdio: ['pipe', 'pipe', 'ignore'] },
     ))
-    const failed = () => {
+    this.failed = () => {
       if (!this.closed) {
         this.close()
         fail()
       }
     }
-    proc.once('exit', failed)
-    proc.once('error', failed)
-    proc.stdin.on('error', failed)
+    proc.once('exit', this.failed)
+    proc.once('error', this.failed)
+    proc.stdin.on('error', this.failed)
     proc.stdout.on('data', (chunk) => {
       this.buffer = Buffer.concat([this.buffer, chunk])
       if (this.first) {
@@ -87,22 +85,21 @@ export class Encoder {
         this.buffer = this.buffer.subarray(15 + length)
         if (tag[0] !== 9 || tag[12] === 2) continue
         const config = tag[12] === 0
-        emit(
-          config ? this.times[0] : this.times.shift(),
-          tag.subarray(16),
-          config ? 1 : tag[11] === 0x17 ? 2 : 3,
-        )
+        if (!config) clearTimeout(this.timeout)
+        emit(this.time, tag.subarray(16), config ? 1 : tag[11] === 0x17 ? 2 : 3)
       }
     })
   }
   write(data, time) {
-    if (this.times.length >= 3 || this.proc.stdin.writableNeedDrain) return false
-    this.times.push(time)
-    this.proc.stdin.write(data)
-    return true
+    // Content-Length lets FFmpeg finish a single image without waiting for another JPEG.
+    this.time = time
+    this.timeout = setTimeout(this.failed, 2400)
+    const header = '--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ' + data.length + '\r\n\r\n'
+    this.proc.stdin.write(Buffer.concat([Buffer.from(header), data, Buffer.from('\r\n')]))
   }
   close() {
     this.closed = true
+    clearTimeout(this.timeout)
     this.proc.stdin.destroy()
     this.proc.kill('SIGKILL')
   }
@@ -130,7 +127,6 @@ export class Media {
   height = 720
   zoom = 1
   mode = 'jpeg'
-  scale = 1
   chain = Promise.resolve()
   constructor(browser) {
     this.browser = browser
@@ -144,7 +140,6 @@ export class Media {
     this.height = Math.round((height * scale) / 2) * 2
     this.quality = clamp(m.quality, 35, 95)
     this.zoom = clamp(m.zoom, 50, 200) / 100
-    this.scale = 1
     this.mode = m.h264 && m.mode !== 'jpeg' ? 'h264' : 'jpeg'
     return this.restart()
   }
@@ -155,9 +150,10 @@ export class Media {
     this.encoder?.close()
     this.encoder = null
     clearTimeout(this.idle)
-    clearTimeout(this.encoderTimeout)
-    // A failed AVC encoder may have been running at reduced resolution.
-    if (this.mode === 'jpeg') this.scale = 1
+    clearTimeout(this.h264Timer)
+    this.h264Timer = null
+    this.pendingH264 = null
+    this.encoding = false
     for (const peer of this.browser.clients) {
       clearTimeout(peer.jpegTimer)
       peer.jpegTimer = null
@@ -165,7 +161,6 @@ export class Media {
       peer.nextJpeg = 0
     }
     this.previous = null
-    this.last = 0
     this.nextFrame = 0
     const start = async () => {
       if (old) await old.send('Page.stopScreencast').catch(() => {})
@@ -181,44 +176,43 @@ export class Media {
       if (generation !== this.generation || !this.browser.clients.size) return
       this.tab = tab
       if (!tab.url && !tab.loading) return
-      const quality = Math.max(32, Math.round(this.quality * this.scale))
       await tab.send('Page.startScreencast', {
         format: 'jpeg',
-        quality,
-        maxWidth: Math.round(this.width * this.scale),
-        maxHeight: Math.round(this.height * this.scale),
+        quality: this.quality,
+        maxWidth: this.width,
+        maxHeight: this.height,
         everyNthFrame: 1,
       })
-      if (generation === this.generation && !this.last) this.still(generation, 200)
+      if (generation === this.generation && !this.previous) {
+        this.idle = setTimeout(() => this.captureFirstFrame(generation), 200)
+      }
     }
     this.chain = this.chain.then(start).catch(() => {})
     return this.chain
   }
   frame(tab, { sessionId, data, metadata }) {
     tab.send('Page.screencastFrameAck', { sessionId }).catch(() => {})
-    if (tab !== this.tab) return
-    const now = Date.now()
-    if (data === this.previous) return
-    const time = metadata.timestamp ? metadata.timestamp * 1000 : now
-    if (this.mode === 'jpeg') {
-      clearTimeout(this.idle)
-      this.previous = data
-      this.last = now
-      this.queueJpeg(data, time)
+    if (tab !== this.tab || data === this.previous) return
+    clearTimeout(this.idle)
+    this.queueFrame(data, metadata.timestamp ? metadata.timestamp * 1000 : Date.now())
+  }
+  async captureFirstFrame(generation) {
+    const time = Date.now()
+    const image = await this.tab
+      ?.send('Page.captureScreenshot', { format: 'jpeg', quality: this.quality, fromSurface: true })
+      .catch(() => null)
+    if (image && generation === this.generation && !this.previous) this.queueFrame(image.data, time)
+  }
+  queueFrame(data, time) {
+    this.previous = data
+    const frame = { data, time }
+    if (this.mode === 'h264') {
+      // Drop superseded captures before encoding, while they have no frame dependencies.
+      this.pendingH264 = frame
+      this.flushH264()
       return
     }
-    // Track the 30 Hz deadline across small CDP scheduling variations.
-    if (now >= this.nextFrame - 4) {
-      this.nextFrame = Math.max(now - 8, this.nextFrame) + frameInterval
-      this.previous = data
-      this.last = now
-      this.encodeH264(Buffer.from(data, 'base64'), time)
-    }
-    this.still(this.generation, 420)
-  }
-  queueJpeg(data, time) {
     // JPEGs are independent. Share one lazy packet and replace unsent frames per viewer.
-    const frame = { data, time }
     for (const peer of this.browser.clients) {
       peer.jpeg = frame
       this.flushJpeg(peer)
@@ -226,7 +220,8 @@ export class Media {
   }
   received(peer) {
     peer.pendingBytes -= peer.inFlight.shift() || 0
-    this.flushJpeg(peer)
+    if (this.mode === 'h264') this.flushH264()
+    else this.flushJpeg(peer)
   }
   flushJpeg(peer) {
     const frame = peer.jpeg
@@ -249,56 +244,45 @@ export class Media {
     frame.bytes ??= packet(this.generation, frame.time, Buffer.from(frame.data, 'base64'), 0)
     sendPacket(peer, frame.bytes)
   }
-  still(generation, delay) {
-    clearTimeout(this.idle)
-    this.idle = setTimeout(async () => {
-      const time = Date.now()
-      const quality = this.mode === 'jpeg' ? this.quality : 94
-      const image = await this.tab
-        ?.send('Page.captureScreenshot', { format: 'jpeg', quality, fromSurface: true })
-        .catch(() => null)
-      if (image && generation === this.generation && this.last < time) {
-        if (this.mode === 'jpeg') this.queueJpeg(image.data, time)
-        else if (this.scale < 1) {
-          this.scale = 1
-          this.restart()
-        } else this.encodeH264(Buffer.from(image.data, 'base64'), time)
-      }
-    }, delay)
-  }
-  encodeH264(data, time) {
-    const generation = this.generation
+  flushH264() {
+    const frame = this.pendingH264
+    if (!frame || this.h264Timer || this.encoding) return
     const peers = [...this.browser.clients]
     if (!peers.length) return
     const now = Date.now()
-    const congestion = peers.every(congested)
-    if (congestion) {
-      this.clearSince = now
-      if (this.scale > 0.55 && now - (this.adjusted || 0) > 700) {
-        this.adjusted = now
-        this.scale = Math.max(0.55, this.scale - 0.2)
-        this.restart()
-      } else this.still(generation, 250)
+    const blocked = peers.every(congested)
+    if (blocked && peers.every((peer) => peer.inFlight.length)) return
+    const delay = blocked ? frameInterval : this.nextFrame - now
+    if (delay > 4) {
+      this.h264Timer = setTimeout(() => {
+        this.h264Timer = null
+        this.flushH264()
+      }, delay)
       return
     }
-    if (this.scale < 1 && now - this.clearSince > 4000) {
-      this.clearSince = now
-      this.scale = Math.min(1, this.scale + 0.1)
-      this.restart()
-      return
-    }
+    this.nextFrame = Math.max(now - 8, this.nextFrame) + frameInterval
+    this.pendingH264 = null
+    this.encoding = true
+    if (!this.encoder) this.startEncoder()
+    this.encoder.write(Buffer.from(frame.data, 'base64'), frame.time)
+  }
+  startEncoder() {
+    const generation = this.generation
     const emit = (stamp, payload, flags) => {
       if (generation !== this.generation) return
-      clearTimeout(this.encoderTimeout)
       const bytes = packet(generation, stamp, payload, flags)
       for (const c of this.browser.clients) {
-        if (flags !== 1 && peers.length > 1 && congested(c)) {
+        if (flags !== 1 && this.browser.clients.size > 1 && congested(c)) {
           c.needsKey = true
           continue
         }
         if (flags === 3 && c.needsKey) continue
         if (flags !== 3) c.needsKey = false
         sendPacket(c, bytes)
+      }
+      if (flags !== 1) {
+        this.encoding = false
+        this.flushH264()
       }
     }
     const fail = () => {
@@ -307,15 +291,6 @@ export class Media {
       this.browser.broadcast({ type: 'toast', text: '编码器不可用，已切换至 JPEG' })
       this.restart()
     }
-    if (!this.encoder) {
-      this.encoder = new Encoder(emit, fail)
-      this.encoderTimeout = setTimeout(fail, 2400)
-    }
-    this.encoder.write(data, time)
-    // The MJPEG demuxer needs the next start marker to flush the previous image.
-    clearTimeout(this.flush)
-    this.flush = setTimeout(() => {
-      if (generation === this.generation) this.encoder?.write(data, time)
-    }, 65)
+    this.encoder = new Encoder(emit, fail, this.quality)
   }
 }

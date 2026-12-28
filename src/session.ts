@@ -167,9 +167,9 @@ export function useSession(openFiles: (target: FileTarget) => void) {
         if (socket !== ws.current) return
         if (e.data instanceof ArrayBuffer) {
           send('received')
-          // A static tab's only JPEG can arrive after its state but before the action ack.
+          // A static tab's only frame (including an AVC keyframe) may precede the action ack.
           const flags = new DataView(e.data).getUint8(0)
-          if (!pending.current || flags === 1 || (flags === 0 && pending.current.id === remote.current.active))
+          if (!pending.current || flags === 1 || pending.current.id === remote.current.active)
             receive.feed(e.data)
           return
         }
