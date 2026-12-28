@@ -112,12 +112,25 @@ export class WebAuthn {
       this.cancel()
   }
 
-  answer(client, { id, responseJson, error }) {
+  answer(client, { id, responseJson, error, reason }) {
     this.checkPage()
     if (!this.pending || this.pending.id !== id || client !== this.client || this.browser.lease) return
     const request = this.pending
     this.pending = undefined
     clearTimeout(request.timer)
+    if (error === 'NotAllowedError' && reason === 'policy') {
+      record(
+        '通行密钥',
+        request.origin,
+        '本机浏览器拒绝远程验证，请检查 WebAuthenticationRemoteDesktopAllowedOrigins 和账号的组织关联',
+      )
+      return this.complete(
+        request,
+        null,
+        error,
+        'The local browser did not authorize WebAuthn for this remote desktop client.',
+      )
+    }
     if (errors.has(error)) return this.complete(request, null, error)
     this.complete(request, typeof responseJson === 'string' ? responseJson : null)
   }
@@ -131,15 +144,17 @@ export class WebAuthn {
     if (notifyBrowser) this.complete(request, null, 'AbortError')
   }
 
-  complete({ operation, requestId }, response = null, error = 'NotAllowedError') {
+  complete({ operation, requestId }, response = null, error = 'NotAllowedError', message) {
     if (!this.session) return
+    const args = [operation, requestId, response, error]
+    if (message) args.push(message)
     this.browser.cdp
       .send(
         'Runtime.callFunctionOn',
         {
           objectId: this.worker,
           functionDeclaration: 'function (...args) { return this.complete(...args) }',
-          arguments: [operation, requestId, response, error].map((value) => ({ value })),
+          arguments: args.map((value) => ({ value })),
           awaitPromise: true,
         },
         this.session,

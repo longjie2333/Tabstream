@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { WebAuthn } from '../server/webauthn.js'
+import { events } from '../server/diagnostics.js'
 
 async function fixture() {
   const results = []
@@ -85,4 +86,24 @@ test('a tab switch cancels the request even when both tabs show the same site', 
   proxy.answer(client, { id: messages[0].id, responseJson: '{}' })
   assert.deepEqual(messages[1], { type: 'passkeyCancel', id: messages[0].id })
   assert.deepEqual(results, [['get', 1, null, 'AbortError']])
+})
+
+test('remote desktop policy denial is distinguished from cancellation without forwarding client text', async () => {
+  const { proxy, client, messages, results, request } = await fixture()
+  const count = events.length
+  request('get', 1)
+  proxy.answer(client, { id: messages[0].id, error: 'NotAllowedError' })
+  assert.equal(events.length, count)
+  request('create', 2)
+  proxy.answer(client, {
+    id: messages[1].id,
+    error: 'NotAllowedError',
+    reason: 'policy',
+    message: 'private browser details',
+  })
+  assert.equal(events[0].origin, 'https://login.example.org')
+  assert.match(events[0].message, /WebAuthenticationRemoteDesktopAllowedOrigins/)
+  assert.equal(results[1][3], 'NotAllowedError')
+  assert.match(results[1][4], /did not authorize/)
+  assert.doesNotMatch(JSON.stringify([events, results]), /private browser details/)
 })

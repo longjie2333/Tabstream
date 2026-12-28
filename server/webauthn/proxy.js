@@ -21,7 +21,15 @@ function configure(enabled, platform) {
   return queue
 }
 
-async function complete(operation, requestId, responseJson, name) {
+const messages = {
+  AbortError: 'The remote WebAuthn request was aborted.',
+  InvalidStateError: 'The authenticator already has a credential for this account.',
+  NotAllowedError: 'The WebAuthn request was denied, canceled or timed out.',
+  NotSupportedError: 'The local browser does not support this WebAuthn request.',
+  SecurityError: 'WebAuthn origin validation failed.',
+}
+
+async function complete(operation, requestId, responseJson, name = 'NotAllowedError', message) {
   const finish = (details) =>
     operation === 'create' ? proxy.completeCreateRequest(details) : proxy.completeGetRequest(details)
   if (responseJson) {
@@ -30,15 +38,17 @@ async function complete(operation, requestId, responseJson, name) {
       return
     } catch {
       // Invalid results leave the browser request pending. A canceled ID is already gone.
+      message = 'The remote browser could not process the WebAuthn response.'
     }
   }
-  const error = { name: name || 'NotAllowedError', message: 'WebAuthn request failed' }
+  const error = { name, message: message || messages[name] }
   await finish({ requestId, error }).catch(() => {})
 }
 
 function forward(operation, { requestId, requestDetailsJson }) {
   if (typeof tabstreamWebAuthn !== 'function') {
-    if (operation !== 'cancel') complete(operation, requestId)
+    if (operation !== 'cancel')
+      complete(operation, requestId, null, 'AbortError', 'The WebAuthn proxy disconnected.')
     return
   }
   tabstreamWebAuthn(JSON.stringify({ operation, requestId, requestDetailsJson }))

@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { Receiver, initial, type Prefs, type Visit, type BookmarkItem, type Send } from './stream'
 import { bindInput } from './input'
-import { Passkeys, passkeySupport } from './webauthn'
+import { Passkeys, passkeySupport, type PasskeyRequest } from './webauthn'
 import { createToastManager } from '@/components/ui/toast'
 
 export const notifications = createToastManager()
@@ -34,7 +34,7 @@ export function useSession(openFiles: (target: FileTarget) => void) {
     ...JSON.parse(localStorage.prefs || '{}'),
   }))
   const [passkeys] = useState(() => new Passkeys())
-  const [localIssue] = useState(passkeySupport)
+  const [localIssue, setLocalIssue] = useState(passkeySupport)
   const passkeyIssue = localIssue || (!state.webAuthn ? '远程通行密钥扩展不可用' : '')
   const enabled = prefs.passkeys && !passkeyIssue && owned && !state.agent && status === 'ready'
   const [result, match] = useState({ index: 0, count: 0, query: '' })
@@ -79,6 +79,10 @@ export function useSession(openFiles: (target: FileTarget) => void) {
     if (patch.predict === undefined && patch.passkeys === undefined) configure.current()
   }
   const zoom = (n: number) => adjust({ zoom: Math.min(200, Math.max(50, Math.round(n))) })
+  const handlePasskey = useEffectEvent(async (socket: WebSocket, request: PasskeyRequest) => {
+    const issue = await passkeys.handle(socket, request, remote.current, enabled && !pending.current, tell)
+    if (issue && socket === ws.current) setLocalIssue(issue)
+  })
   async function dropFiles(files: File[]) {
     if (!files.length || !active || !owned || state.agent) return
     try {
@@ -253,13 +257,7 @@ export function useSession(openFiles: (target: FileTarget) => void) {
             break
           }
           case 'passkey':
-            await passkeys.handle(
-              socket,
-              m,
-              remote.current,
-              settings.current.passkeys && !localIssue && !pending.current,
-              tell,
-            )
+            await handlePasskey(socket, m)
             break
           case 'passkeyCancel':
             passkeys.cancel(m.id)

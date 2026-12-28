@@ -4,7 +4,7 @@ type RemoteSource = { origin: string; sameOriginWithAncestors: boolean }
 type Options = (PublicKeyCredentialRequestOptionsJSON | PublicKeyCredentialCreationOptionsJSON) & {
   extensions: { remoteDesktopClientOverride: RemoteSource }
 }
-type Request = { id: string; tab: string; operation: 'get' | 'create'; options: Options }
+export type PasskeyRequest = { id: string; tab: string; operation: 'get' | 'create'; options: Options }
 
 export function passkeySupport() {
   if (location.protocol !== 'https:') return '请通过 HTTPS 访问 Tabstream'
@@ -16,8 +16,8 @@ export function passkeySupport() {
   )
     return '本机浏览器不支持远程通行密钥'
 
-  // Chromium exposes the override only under remote desktop policy. Web IDL reads
-  // supported dictionary members synchronously, before checking the aborted signal.
+  // Web IDL reads supported members before checking the aborted signal. This only
+  // detects API support. Chromium authorizes the origin on the actual request.
   let supported = false
   const extensions = {
     get remoteDesktopClientOverride() {
@@ -37,7 +37,7 @@ export function passkeySupport() {
   return supported ? '' : '需在本机浏览器策略中启用 WebAuthn 远程桌面支持'
 }
 
-async function authenticate({ operation, options }: Request, signal: AbortSignal) {
+async function authenticate({ operation, options }: PasskeyRequest, signal: AbortSignal) {
   // The standard JSON parsers can omit the browser-specific remote desktop extension.
   const extensions = { remoteDesktopClientOverride: options.extensions.remoteDesktopClientOverride }
   if (operation === 'create' && 'rp' in options) {
@@ -64,7 +64,7 @@ export class Passkeys {
 
   async handle(
     socket: WebSocket,
-    request: Request,
+    request: PasskeyRequest,
     state: State,
     enabled: boolean,
     tell: (text: string) => void,
@@ -109,7 +109,16 @@ export class Passkeys {
     } catch (error) {
       if (controller.signal.aborted) return
       const name = error instanceof DOMException ? error.name : 'NotSupportedError'
-      if (name === 'SecurityError') tell('请检查本机 WebAuthn 策略是否允许 ' + location.origin)
+      if (
+        error instanceof DOMException &&
+        name === 'NotAllowedError' &&
+        error.message.includes('remoteDesktopClientOverride')
+      ) {
+        reply({ error: name, reason: 'policy' })
+        tell('本机浏览器未授权 Tabstream 使用远程通行密钥，已暂停透传')
+        return '请检查 ' + location.origin + ' 的远程桌面策略和浏览器账号的组织关联，授权后刷新页面'
+      }
+      if (name === 'SecurityError') tell('通行密钥请求未通过网站来源校验')
       if (name === 'NotSupportedError') tell('本机不支持此通行密钥请求')
       reply({ error: name })
     } finally {
