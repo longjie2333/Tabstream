@@ -412,12 +412,14 @@ export type SettingsSelectProps = {
   disabled?: boolean;
   name?: string;
   className?: string;
+  /** Search the options in a field above the list. */
+  searchPlaceholder?: string;
   /** Portal target for the list. Defaults to document.body. */
   container?: BaseSelect.Portal.Props["container"];
 };
 
 /** A compact select for the right side of a row, labelled by the row. */
-export function SettingsSelect({ options, value: valueProp, defaultValue, onValueChange, disabled, name, className, container }: SettingsSelectProps) {
+export function SettingsSelect({ options, value: valueProp, defaultValue, onValueChange, disabled, name, className, searchPlaceholder, container }: SettingsSelectProps) {
   const row = useSettingsRow();
   const [value, setValue] = useControllableState<string | undefined>({ value: valueProp, defaultValue: defaultValue ?? options[0]?.value });
   const [optimistic, setOptimistic] = useState<string | null>(null);
@@ -444,7 +446,7 @@ export function SettingsSelect({ options, value: valueProp, defaultValue, onValu
     );
   };
 
-  return (
+  const content = (
     <BaseSelect.Root items={items} value={current} onValueChange={(v) => v != null && attempt(v as string)} disabled={disabled || row?.disabled} name={name}>
       <BaseSelect.Trigger
         aria-labelledby={row?.labelId}
@@ -470,29 +472,45 @@ export function SettingsSelect({ options, value: valueProp, defaultValue, onValu
               "transition-[opacity,scale] duration-150 ease-out-expo data-ending-style:duration-100",
               "data-starting-style:scale-[0.96] data-starting-style:opacity-0 data-ending-style:scale-[0.98] data-ending-style:opacity-0",
               "motion-reduce:data-starting-style:scale-100 motion-reduce:data-ending-style:scale-100",
+              searchPlaceholder && "flex max-h-[min(var(--available-height),22rem)] w-80 min-w-0 flex-col",
             )}
           >
-            <ScrollArea className="max-h-[min(var(--available-height),16rem)]"><BaseSelect.List className="outline-none">
-              {options.map((o) => (
-                <BaseSelect.Item
-                  key={o.value}
-                  value={o.value}
-                  disabled={o.disabled}
-                  className="flex h-8 cursor-default items-center gap-2 rounded-lg pr-2 pl-2 text-[13px] outline-none select-none data-highlighted:bg-line data-disabled:text-fg-4 pointer-coarse:h-10"
-                >
-                  <BaseSelect.ItemText className="min-w-0 flex-1 truncate">{o.label}</BaseSelect.ItemText>
-                  <span className="grid size-4 shrink-0 place-items-center">
-                    <BaseSelect.ItemIndicator>
-                      <Check size={14} />
-                    </BaseSelect.ItemIndicator>
-                  </span>
-                </BaseSelect.Item>
-              ))}
-            </BaseSelect.List></ScrollArea>
+            {searchPlaceholder && (
+              <BaseSelect.Input
+                aria-label={searchPlaceholder}
+                placeholder={searchPlaceholder}
+                className="m-1 h-8 min-h-8 min-w-0 rounded-lg border border-line-2 bg-frame px-2.5 text-base text-fg outline-none focus:border-fg-3 sm:text-[13px]"
+              />
+            )}
+            <ScrollArea className="max-h-[min(var(--available-height),16rem)]">
+              {searchPlaceholder && (
+                <BaseSelect.Empty className="px-2 py-3 text-center text-[13px] text-fg-3">
+                  没有匹配的选项
+                </BaseSelect.Empty>
+              )}
+              <BaseSelect.List className="outline-none">
+                {options.map((o) => (
+                  <BaseSelect.Item
+                    key={o.value}
+                    value={o.value}
+                    disabled={o.disabled}
+                    className="flex h-8 cursor-default items-center gap-2 rounded-lg pr-2 pl-2 text-[13px] outline-none select-none data-highlighted:bg-line data-disabled:text-fg-4 pointer-coarse:h-10"
+                  >
+                    <BaseSelect.ItemText className="min-w-0 flex-1 truncate">{o.label}</BaseSelect.ItemText>
+                    <span className="grid size-4 shrink-0 place-items-center">
+                      <BaseSelect.ItemIndicator>
+                        <Check size={14} />
+                      </BaseSelect.ItemIndicator>
+                    </span>
+                  </BaseSelect.Item>
+                ))}
+              </BaseSelect.List>
+            </ScrollArea>
           </BaseSelect.Popup>
         </BaseSelect.Positioner>
       </BaseSelect.Portal>
     </BaseSelect.Root>
   );
+  return searchPlaceholder ? <BaseSelect.FilterProvider autoHighlight>{content}</BaseSelect.FilterProvider> : content;
 }
 

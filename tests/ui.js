@@ -20,6 +20,8 @@ try {
   const errors = []
   page.on('pageerror', (error) => errors.push(error.message))
   let saved = defaultSettings()
+  saved.identity.timezone = 'US/Pacific'
+  saved.identity.locale = 'en-001'
   let launched = structuredClone(saved)
   let failLoad = true
   let loads = 0
@@ -165,8 +167,8 @@ try {
   assert.equal(await page.locator('.restart-label sup').count(), 5)
   assert.equal(
     await page.locator('.egress-body section > header p').count(),
-    1,
-    'only permission group has descriptive text',
+    4,
+    'setting groups describe their purpose',
   )
   assert.equal(await row('出口模式').locator('p').count(), 0, 'mode description removed')
   await row('出口模式').getByRole('combobox').click()
@@ -213,16 +215,49 @@ try {
   await waitStatus('上游代理', 'saved')
   assert.equal(saved.egress.upstream, '', 'explicit empty input clears saved proxy')
 
+  assert.ok(
+    (await row('时区').getByRole('combobox').innerText()).includes('US/Pacific'),
+    'legacy timezone remains visible',
+  )
+  assert.ok(
+    (await row('语言').getByRole('combobox').innerText()).includes('en-001'),
+    'legacy language remains visible',
+  )
+  assert.equal(await button('应用').count(), 0, 'selection saves without confirmation')
+  await row('时区').getByRole('combobox').click()
+  await page.getByRole('searchbox', { name: '搜索时区' }).fill('not-a-real-timezone')
+  await page.getByText('没有匹配的选项', { exact: true }).waitFor()
+  await page.getByRole('searchbox', { name: '搜索时区' }).fill('Shanghai')
   finish = holdSave()
-  await field('时区').fill('Asia/Shanghai')
-  await button('应用').click()
-  await waitStatus('应用时区与语言', 'saving')
-  await field('时区').fill('Asia/Tokyo')
+  await page.getByRole('option', { name: /Asia\/Shanghai/ }).click()
+  await waitStatus('时区', 'saving')
+  assert.equal(await row('语言').getByRole('combobox').isDisabled(), true)
   finish()
-  await waitStatus('应用时区与语言', 'saved')
-  assert.equal(await field('时区').inputValue(), 'Asia/Tokyo')
+  await waitStatus('时区', 'saved')
   assert.equal(saved.identity.timezone, 'Asia/Shanghai')
-  await button('应用').click({ trial: true })
+  await row('语言').getByRole('combobox').click()
+  await page.getByRole('searchbox', { name: '搜索语言' }).fill('日语')
+  await page.getByRole('option', { name: /日语.*ja$/ }).click()
+  await waitStatus('语言', 'saved')
+  assert.equal(saved.identity.locale, 'ja')
+  await row('时区').getByRole('combobox').click()
+  await page.getByRole('searchbox', { name: '搜索时区' }).fill('Tokyo')
+  finish = holdSave()
+  await page.getByRole('searchbox', { name: '搜索时区' }).press('ArrowDown')
+  await page.getByRole('searchbox', { name: '搜索时区' }).press('Enter')
+  await waitStatus('时区', 'saving')
+  finish(400)
+  await waitStatus('时区', 'error')
+  assert.equal(saved.identity.timezone, 'Asia/Shanghai', 'failed selection keeps saved value')
+  assert.ok((await row('时区').getByRole('combobox').innerText()).includes('Asia/Shanghai'))
+  await row('时区').getByRole('button', { name: '重试', exact: true }).click()
+  await waitStatus('时区', 'saved')
+  assert.equal(saved.identity.timezone, 'Asia/Tokyo')
+  await row('语言').getByRole('combobox').click()
+  await page.getByRole('searchbox', { name: '搜索语言' }).fill('跟随服务器')
+  await page.getByRole('option', { name: '跟随服务器', exact: true }).click()
+  await waitStatus('语言', 'saved')
+  assert.equal(saved.identity.locale, '')
   let finishRestart
   nextRestart = new Promise((resolve) => {
     finishRestart = resolve
@@ -231,7 +266,7 @@ try {
   await page.waitForFunction(
     () => document.querySelector('[aria-label=重启浏览器]').getAttribute('aria-busy') === 'true',
   )
-  assert.equal(await button('应用').isDisabled(), true)
+  assert.equal(await row('时区').getByRole('combobox').isDisabled(), true)
   finishRestart(503)
   await button('重试重启').waitFor()
   await button('重试重启').click()
@@ -239,7 +274,7 @@ try {
     () => document.querySelector('[aria-label=重启浏览器]').getAttribute('data-variant') === 'ghost',
   )
   assert.equal(restarts, 2)
-  assert.equal(await field('时区').inputValue(), 'Asia/Tokyo', 'restart preserves unsubmitted draft')
+  assert.ok((await row('时区').getByRole('combobox').innerText()).includes('Asia/Tokyo'))
 
   for (const [width, height] of [
     [1440, 900],
@@ -253,7 +288,7 @@ try {
     })
     const layout = await viewport.evaluate((element) => {
       const panel = element.closest('.egress-panel').getBoundingClientRect()
-      const header = element.closest('.egress-panel').querySelector('.egress-head').getBoundingClientRect()
+      const header = element.closest('.egress-panel').firstElementChild.getBoundingClientRect()
       return {
         width: element.clientWidth,
         content: element.scrollWidth,
@@ -268,7 +303,7 @@ try {
     )
     assert.ok(layout.left >= 0 && layout.right <= width, 'panel fits viewport at ' + width)
     assert.ok(layout.header >= 40, 'header retains height at ' + width)
-    const centers = await page.locator('.egress-head').evaluate((element) =>
+    const centers = await page.locator('.egress-panel > div:first-child').evaluate((element) =>
       [...element.children].map((child) => {
         const rect = child.getBoundingClientRect()
         return rect.y + rect.height / 2
@@ -278,6 +313,42 @@ try {
       Math.max(...centers) - Math.min(...centers) < 1,
       'header controls vertically centered at ' + width,
     )
+    const alignment = await button('返回菜单').evaluate((element) => {
+      const label = [...element.querySelectorAll('span')]
+        .find(
+          (node) =>
+            node.childNodes.length === 1 &&
+            node.firstChild.nodeType === Node.TEXT_NODE &&
+            node.textContent === '返回',
+        )
+        .getBoundingClientRect()
+      const icon = element.querySelector('svg').getBoundingClientRect()
+      return {
+        delta: Math.abs(icon.y + icon.height / 2 - label.y - label.height / 2),
+        separated: label.left > icon.right,
+      }
+    })
+    assert.ok(
+      alignment.delta < 1 && alignment.separated,
+      'back icon and label horizontally aligned at ' + width,
+    )
+    const inputBounds = await field('上游代理地址').locator('..').boundingBox()
+    const saveBounds = await button('保存代理').boundingBox()
+    assert.ok(
+      Math.abs(inputBounds.height - saveBounds.height) < 1,
+      'proxy input and button same height at ' + width,
+    )
+    await row('时区').getByRole('combobox').click()
+    await page.getByRole('searchbox', { name: '搜索时区' }).fill('UTC')
+    const optionBounds = await page.getByRole('option', { name: /^UTC/ }).boundingBox()
+    if (process.env.TEST_SCREENSHOTS && width === 375)
+      await page.screenshot({ path: join(process.env.TEST_SCREENSHOTS, 'tabstream-timezone-search.png') })
+    assert.ok(
+      optionBounds.x >= 0 && optionBounds.x + optionBounds.width <= width,
+      'search options fit at ' + width,
+    )
+    await page.keyboard.press('Escape')
+    await viewport.waitFor()
     for (const permission of ['通知', '位置', '摄像头', '麦克风']) {
       const bounds = await row(permission).boundingBox()
       assert.ok(bounds.height <= 50, permission + ' remains compact at ' + width)
@@ -323,6 +394,9 @@ try {
   console.log(
     'UI checks passed: drafts, save feedback/retry, active mode, scrolling, layout, focus and dialog headers',
   )
+} catch (error) {
+  console.error('UI regression failed', error.message)
+  throw error
 } finally {
   await browser?.close()
   await server.close()

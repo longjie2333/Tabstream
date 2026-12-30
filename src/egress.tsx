@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import {
@@ -12,6 +12,7 @@ import { ErrorState } from '@/components/ui/error-state'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { ChevronLeft, Globe, Refresh } from '@/lib/icons'
 import { tell } from './session'
+import { includeCurrent, languageOptions, timezoneOptions } from './identity-options'
 
 // 与 server/settings.js 的 publicSettings() 返回结构一致（口令只返回是否已配置与打码地址）。
 type Settings = {
@@ -58,8 +59,6 @@ export function EgressSettings({ onBack, clientId }: { onBack: () => void; clien
   const [error, setError] = useState('')
   const [revision, reload] = useState(0)
   const [upstream, setUpstream] = useState<string | null>(null)
-  const [timezone, setTimezone] = useState('')
-  const [locale, setLocale] = useState('')
   const [saveKey, setSaveKey] = useState('')
   const [saveError, setSaveError] = useState('')
   const [restarting, setRestarting] = useState(false)
@@ -69,6 +68,14 @@ export function EgressSettings({ onBack, clientId }: { onBack: () => void; clien
   const saveStatus = useSaveStatus()
   const pending = saveStatus.status === 'saving'
   const busy = pending || restarting
+  const timezones = useMemo(
+    () => includeCurrent(timezoneOptions, state?.identity.timezone),
+    [state?.identity.timezone],
+  )
+  const languages = useMemo(
+    () => includeCurrent(languageOptions, state?.identity.locale),
+    [state?.identity.locale],
+  )
 
   useEffect(() => {
     const controller = new AbortController()
@@ -80,8 +87,6 @@ export function EgressSettings({ onBack, clientId }: { onBack: () => void; clien
       })
       .then((data: State) => {
         setState(data)
-        setTimezone(data.identity.timezone)
-        setLocale(data.identity.locale)
       })
       .catch((e) => {
         if (!controller.signal.aborted) setError(e.message || '加载失败')
@@ -155,16 +160,15 @@ export function EgressSettings({ onBack, clientId }: { onBack: () => void; clien
   }
 
   const header = (
-    <div className="egress-head">
-      <Button variant="ghost" size="sm" leadingIcon={<ChevronLeft />} onClick={onBack} aria-label="返回菜单">
+    <div className="flex shrink-0 items-center gap-2 border-b border-line-2 p-2">
+      <Button variant="ghost" leadingIcon={<ChevronLeft />} onClick={onBack} aria-label="返回菜单">
         返回
       </Button>
-      <strong>
+      <strong className="flex min-w-0 flex-1 items-center gap-1.5 whitespace-nowrap text-[13px] font-medium leading-5">
         <Globe size={14} /> 出口与身份
       </strong>
       <Button
         variant={state?.restartRequired ? 'primary' : 'ghost'}
-        size="sm"
         leadingIcon={<Refresh />}
         loading={restarting}
         disabled={!state || pending}
@@ -197,14 +201,13 @@ export function EgressSettings({ onBack, clientId }: { onBack: () => void; clien
   }
 
   const transparent = state.transparent
-  const identityDirty = timezone.trim() !== state.identity.timezone || locale.trim() !== state.identity.locale
 
   return (
     <div className="egress-panel">
       {header}
       <ScrollArea className="egress-scroll" contentClassName="egress-body" aria-label="出口与身份设置">
         {restartError && <ErrorState heading={restartError} retryLabel="重试重启" onRetry={restart} />}
-        <SettingsGroup title="网络出口">
+        <SettingsGroup title="网络出口" description="设置浏览器的网络连接方式和上游代理。">
           <SettingsRow label={<RestartLabel>出口模式</RestartLabel>} {...feedback('mode')}>
             <SettingsSelect
               options={[
@@ -242,7 +245,6 @@ export function EgressSettings({ onBack, clientId }: { onBack: () => void; clien
               />
               <Button
                 variant="secondary"
-                size="sm"
                 loading={pending && saveKey === 'upstream'}
                 disabled={restarting || (pending ? saveKey !== 'upstream' : upstream === null)}
                 onClick={() => save('upstream', {}, { upstream: upstream?.trim() ?? '' })}
@@ -258,45 +260,26 @@ export function EgressSettings({ onBack, clientId }: { onBack: () => void; clien
           )}
         </SettingsGroup>
 
-        <SettingsGroup title="身份环境">
-          <SettingsRow label={<RestartLabel>时区</RestartLabel>} description="IANA 时区">
-            <Input
-              aria-label="时区"
+        <SettingsGroup title="身份环境" description="设置网页使用的时区和语言。">
+          <SettingsRow label={<RestartLabel>时区</RestartLabel>} {...feedback('timezone')}>
+            <SettingsSelect
               className="w-56"
-              placeholder="跟随服务器"
-              value={timezone}
-              onValueChange={setTimezone}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && identityDirty)
-                  save('identity', { identity: { timezone: timezone.trim(), locale: locale.trim() } })
-              }}
+              options={timezones}
+              searchPlaceholder="搜索时区"
+              value={state.identity.timezone}
+              disabled={busy}
+              onValueChange={(timezone) => save('timezone', { identity: { timezone } })}
             />
           </SettingsRow>
-          <SettingsRow label={<RestartLabel>语言</RestartLabel>} description="BCP 47 标签">
-            <Input
-              aria-label="语言"
+          <SettingsRow label={<RestartLabel>语言</RestartLabel>} {...feedback('locale')}>
+            <SettingsSelect
               className="w-56"
-              placeholder="跟随服务器"
-              value={locale}
-              onValueChange={setLocale}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && identityDirty)
-                  save('identity', { identity: { timezone: timezone.trim(), locale: locale.trim() } })
-              }}
+              options={languages}
+              searchPlaceholder="搜索语言"
+              value={state.identity.locale}
+              disabled={busy}
+              onValueChange={(locale) => save('locale', { identity: { locale } })}
             />
-          </SettingsRow>
-          <SettingsRow label="应用时区与语言" {...feedback('identity')}>
-            <Button
-              variant="secondary"
-              size="sm"
-              loading={pending && saveKey === 'identity'}
-              disabled={restarting || (pending ? saveKey !== 'identity' : !identityDirty)}
-              onClick={() =>
-                save('identity', { identity: { timezone: timezone.trim(), locale: locale.trim() } })
-              }
-            >
-              应用
-            </Button>
           </SettingsRow>
         </SettingsGroup>
 
@@ -315,7 +298,7 @@ export function EgressSettings({ onBack, clientId }: { onBack: () => void; clien
           ))}
         </SettingsGroup>
 
-        <SettingsGroup title="Profile 隔离">
+        <SettingsGroup title="Profile 隔离" description="管理 Cookie、登录状态和会话数据的保存与隔离。">
           <SettingsRow
             label={<RestartLabel>Profile 模式</RestartLabel>}
             description={

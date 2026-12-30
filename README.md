@@ -83,7 +83,7 @@ sudo -u tabstream env ACCESS_POLICY=/etc/tabstream/access.json /opt/tabstream/ru
   - `iptables` 把 Chrome UID 的 53 端口 DNAT 到本机 DNS 转发器，拒绝该 UID 访问回环、私网及保留网段，`ip6tables` 拒绝该 UID 的 IPv6；
   - 本机 DNS 转发器（UDP/TCP `127.0.0.1` 随机端口）经上游或系统解析器查询，并用访问策略校验应答，命中拒绝规则时返回 NXDOMAIN 并记入访问诊断；
   - 以 `tabstream-chrome` 身份启动 `xvfb-run` 和 Chrome，Profile 位于 `/var/lib/tabstream-chrome/profile`，扩展先复制到 `/run/tabstream-egress/stage-<token>/` 只读目录。
-- **身份环境**：`时区`（IANA 名称，如 `Europe/Berlin`，空为跟随服务器）、`语言`（BCP 47，如 `de-DE`）。语言同时设置 `--accept-lang`、`LANG`/`LANGUAGE`/`LC_MESSAGES`，浏览器界面语言与 `Accept-Language` 随之对齐。
+- **身份环境**：时区和语言通过可搜索选择框设置，选中后自动保存，可选“跟随服务器”。时区支持 IANA 名称搜索，语言支持中文名称和 BCP 47 代码搜索，已有配置保留显示。语言同时设置 `--accept-lang`、`LANG`/`LANGUAGE`/`LC_MESSAGES`，浏览器界面语言与 `Accept-Language` 随之对齐。
 - **站点权限**：通知、地理位置、摄像头、麦克风四项，默认全部拒绝。通过 `Browser.setPermission` 设为浏览器级默认值，页面内 `Notification.permission`、`navigator.permissions.query` 与请求结果都会反映该设置。
 - **Profile 隔离**：`持久`（默认）或 `临时`（每次启动清空 Profile）；`租约上下文隔离` 开启后，每次新租约都会以临时 Profile 重启浏览器，不同租约之间不共享 Cookie、存储与登录态。
 
