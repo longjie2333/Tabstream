@@ -1,7 +1,15 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
-import { SettingsGroup, SettingsRow, SettingsSelect, SettingsSwitch } from '@/components/ui/settings-row'
+import {
+  SettingsGroup,
+  SettingsRow,
+  SettingsSelect,
+  SettingsSwitch,
+  useSaveStatus,
+} from '@/components/ui/settings-row'
+import { ErrorState } from '@/components/ui/error-state'
+import { ScrollArea } from '@/components/ui/scroll-area'
 import { ChevronLeft, Globe } from '@/lib/icons'
 
 // 与 server/settings.js 的 publicSettings() 返回结构一致（口令只返回是否已配置与打码地址）。
@@ -33,20 +41,26 @@ const allowDeny = [
   { value: 'deny', label: '拒绝' },
   { value: 'allow', label: '允许' },
 ]
+const modeNames = { 'policy-proxy': '策略代理', transparent: '透明出口' }
 
 // 二级菜单「菜单 → 出口与身份」：出口模式、上游代理、时区/语言对齐、站点权限与 profile 隔离。
 // 所有项保存在服务端 DATA_DIR/settings.json（/api/egress），不在代码里写死。
 export function EgressSettings({ onBack }: { onBack: () => void }) {
   const [state, setState] = useState<State | null>(null)
   const [error, setError] = useState('')
-  const [pending, setPending] = useState(false)
-  const [upstream, setUpstream] = useState('')
-  const [upstreamTouched, setUpstreamTouched] = useState(false)
+  const [revision, reload] = useState(0)
+  const [upstream, setUpstream] = useState<string | null>(null)
   const [timezone, setTimezone] = useState('')
   const [locale, setLocale] = useState('')
+  const [saveKey, setSaveKey] = useState('')
+  const [saveError, setSaveError] = useState('')
+  const saving = useRef(false)
+  const saveStatus = useSaveStatus()
+  const pending = saveStatus.status === 'saving'
 
   useEffect(() => {
     const controller = new AbortController()
+    setError('')
     fetch('/api/egress', { signal: controller.signal })
       .then((res) => {
         if (!res.ok) throw new Error('无法读取出口与身份配置')
@@ -61,12 +75,13 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
         if (!controller.signal.aborted) setError(e.message || '加载失败')
       })
     return () => controller.abort()
-  }, [])
+  }, [revision])
 
-  async function save(patch: Patch, options: { upstream?: string } = {}) {
-    if (!state || pending) return
-    setPending(true)
-    setError('')
+  function save(key: string, patch: Patch, options: { upstream?: string } = {}) {
+    if (!state || saving.current || pending) return
+    saving.current = true
+    setSaveKey(key)
+    setSaveError('')
     const body = {
       // 上游代理只在用户改动后显式提交；不提交时后端保留原值。
       egress: {
@@ -75,30 +90,41 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
       },
       identity: patch.identity ? { ...state.identity, ...patch.identity } : state.identity,
     }
-    try {
-      const res = await fetch('/api/egress', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.error || '保存失败')
-      setState(data)
-      if (options.upstream !== undefined) {
-        setUpstream('')
-        setUpstreamTouched(false)
+    const request = (async () => {
+      try {
+        const res = await fetch('/api/egress', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.error || '保存失败，请重试')
+        setState(data)
+        if (options.upstream !== undefined) {
+          // Keep edits made while this request was in flight. null means the field is untouched.
+          setUpstream((current) => (current === upstream ? null : current))
+        }
+      } catch (e) {
+        setSaveError(e instanceof Error ? e.message : '保存失败，请重试')
+        throw e
+      } finally {
+        saving.current = false
       }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '保存失败')
-    } finally {
-      setPending(false)
+    })()
+    saveStatus.track(request, () => save(key, patch, options))
+  }
+
+  function feedback(key: string) {
+    return {
+      status: saveKey === key ? saveStatus.visible : ('idle' as const),
+      errorText: saveError,
+      onRetry: saveKey === key && saveStatus.canRetry ? saveStatus.retry : undefined,
     }
   }
 
   const header = (
     <div className="egress-head">
-      <Button variant="ghost" size="sm" onClick={onBack} aria-label="返回菜单">
-        <ChevronLeft />
+      <Button variant="ghost" size="sm" leadingIcon={<ChevronLeft />} onClick={onBack} aria-label="返回菜单">
         返回
       </Button>
       <strong>
@@ -111,9 +137,18 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
     return (
       <div className="egress-panel">
         {header}
-        <p className="egress-status" role="status">
-          {error || '加载中…'}
-        </p>
+        {error ? (
+          <ErrorState
+            className="m-3"
+            heading={error}
+            retryLabel="重试"
+            onRetry={() => reload((value) => value + 1)}
+          />
+        ) : (
+          <p className="egress-status" role="status">
+            加载中…
+          </p>
+        )}
       </div>
     )
   }
@@ -124,19 +159,18 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
   return (
     <div className="egress-panel">
       {header}
-      <div className="egress-body">
+      <ScrollArea className="egress-scroll" contentClassName="egress-body" aria-label="出口与身份设置">
         {state.restartRequired && (
           <p className="egress-notice" role="status">
-            已保存。出口模式、上游代理、时区、语言或 Profile 模式的更改需要重启 Tabstream 服务后生效。
+            配置已保存，重启 Tabstream 服务后生效。
           </p>
         )}
-        {error && (
-          <p className="egress-error" role="alert">
-            {error}
-          </p>
-        )}
-        <SettingsGroup title="网络出口" description="浏览器流量从哪里出去。上游留空表示直连服务器网络。">
-          <SettingsRow label="出口模式" description="策略代理即时生效；透明出口需要 Linux 上的 egressd">
+        <SettingsGroup title="网络出口" description="更改出口模式与上游代理后需重启服务。">
+          <SettingsRow
+            label="出口模式"
+            description={'当前使用' + modeNames[state.activeMode]}
+            {...feedback('mode')}
+          >
             <SettingsSelect
               options={[
                 { value: 'policy-proxy', label: '策略代理' },
@@ -144,45 +178,43 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
               ]}
               value={state.egress.mode}
               disabled={pending}
-              onValueChange={(mode) => save({ egress: { mode: mode as Settings['egress']['mode'] } })}
+              onValueChange={(mode) => save('mode', { egress: { mode: mode as Settings['egress']['mode'] } })}
             />
           </SettingsRow>
           <SettingsRow
             label="上游代理"
-            description={state.egress.upstreamConfigured ? '当前：' + state.egress.upstreamMasked : '未配置（直连）'}
-          >
-            <Input
-              aria-label="上游代理地址"
-              className="w-56"
-              placeholder="socks5://user:pass@host:1080"
-              value={upstream}
-              onValueChange={(value) => {
-                setUpstream(value)
-                setUpstreamTouched(true)
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && upstreamTouched) save({}, { upstream: upstream.trim() })
-              }}
-            />
-          </SettingsRow>
-          <SettingsRow
-            label="保存上游代理"
+            className="egress-field"
             description={
-              upstreamTouched
-                ? upstream.trim()
-                  ? '将通过上方填写的代理访问目标站点'
-                  : '留空保存：清除上游代理，改为直连'
-                : '支持 socks5://、socks5h:// 与 http://'
+              upstream === ''
+                ? '留空保存将清除代理，改为直连'
+                : state.egress.upstreamConfigured
+                  ? '已保存 ' + state.egress.upstreamMasked
+                  : '支持 socks5://、socks5h:// 与 http://'
             }
+            {...feedback('upstream')}
           >
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={pending || !upstreamTouched}
-              onClick={() => save({}, { upstream: upstream.trim() })}
-            >
-              保存代理
-            </Button>
+            <div className="egress-proxy-controls">
+              <Input
+                aria-label="上游代理地址"
+                className="min-w-0 flex-1"
+                placeholder="socks5://user:pass@host:1080"
+                value={upstream ?? ''}
+                onValueChange={setUpstream}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && upstream !== null)
+                    save('upstream', {}, { upstream: upstream.trim() })
+                }}
+              />
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={pending && saveKey === 'upstream'}
+                disabled={pending ? saveKey !== 'upstream' : upstream === null}
+                onClick={() => save('upstream', {}, { upstream: upstream?.trim() ?? '' })}
+              >
+                保存代理
+              </Button>
+            </div>
           </SettingsRow>
           {state.egress.mode === 'transparent' && !transparent.available && (
             <p className="egress-error" role="alert">
@@ -191,11 +223,8 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
           )}
         </SettingsGroup>
 
-        <SettingsGroup
-          title="身份环境"
-          description="让浏览器的时区、语言与出口地区一致；留空跟随服务器。修改后需重启服务。"
-        >
-          <SettingsRow label="时区" description="IANA 时区，例如 Asia/Shanghai 或 America/Los_Angeles">
+        <SettingsGroup title="身份环境" description="留空跟随服务器，更改后需重启服务。">
+          <SettingsRow label="时区" description="IANA 时区">
             <Input
               aria-label="时区"
               className="w-56"
@@ -203,11 +232,12 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
               value={timezone}
               onValueChange={setTimezone}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && identityDirty) save({ identity: { timezone: timezone.trim(), locale: locale.trim() } })
+                if (e.key === 'Enter' && identityDirty)
+                  save('identity', { identity: { timezone: timezone.trim(), locale: locale.trim() } })
               }}
             />
           </SettingsRow>
-          <SettingsRow label="语言" description="BCP 47 语言标签，例如 zh-CN 或 en-US">
+          <SettingsRow label="语言" description="BCP 47 标签">
             <Input
               aria-label="语言"
               className="w-56"
@@ -215,44 +245,48 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
               value={locale}
               onValueChange={setLocale}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && identityDirty) save({ identity: { timezone: timezone.trim(), locale: locale.trim() } })
+                if (e.key === 'Enter' && identityDirty)
+                  save('identity', { identity: { timezone: timezone.trim(), locale: locale.trim() } })
               }}
             />
           </SettingsRow>
-          <SettingsRow label="应用时区与语言" description="同时作用于 Intl、Accept-Language 与浏览器界面语言">
+          <SettingsRow label="应用时区与语言" {...feedback('identity')}>
             <Button
               variant="secondary"
               size="sm"
-              disabled={pending || !identityDirty}
-              onClick={() => save({ identity: { timezone: timezone.trim(), locale: locale.trim() } })}
+              loading={pending && saveKey === 'identity'}
+              disabled={pending ? saveKey !== 'identity' : !identityDirty}
+              onClick={() =>
+                save('identity', { identity: { timezone: timezone.trim(), locale: locale.trim() } })
+              }
             >
               应用
             </Button>
           </SettingsRow>
         </SettingsGroup>
 
-        <SettingsGroup
-          title="站点权限"
-          description="浏览器层面的默认权限：页面原生的通知/定位/摄像头/麦克风 API 直接得到对应结果，不改写页面脚本。即时生效。"
-        >
+        <SettingsGroup title="站点权限" description="更改后即时生效。">
           {permissionLabels.map(([name, label]) => (
-            <SettingsRow key={name} label={label}>
+            <SettingsRow key={name} label={label} {...feedback(name)}>
               <SettingsSelect
                 options={allowDeny}
                 value={state.identity.permissions[name]}
                 disabled={pending}
                 onValueChange={(value) =>
-                  save({ identity: { permissions: { ...state.identity.permissions, [name]: value } } })
+                  save(name, { identity: { permissions: { ...state.identity.permissions, [name]: value } } })
                 }
               />
             </SettingsRow>
           ))}
         </SettingsGroup>
 
-        <SettingsGroup title="Profile 隔离" description="不同会话之间是否共用 Cookie、存储与指纹。">
+        <SettingsGroup title="Profile 隔离">
           <SettingsRow
             label="Profile 模式"
-            description={state.identity.profileMode === 'ephemeral' ? '每次启动清空，不保留登录态' : '跨重启持久保存'}
+            description={
+              state.identity.profileMode === 'ephemeral' ? '每次启动清空，不保留登录态' : '跨重启持久保存'
+            }
+            {...feedback('profile')}
           >
             <SettingsSelect
               options={[
@@ -261,21 +295,24 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
               ]}
               value={state.identity.profileMode}
               disabled={pending}
-              onValueChange={(value) => save({ identity: { profileMode: value as Settings['identity']['profileMode'] } })}
+              onValueChange={(value) =>
+                save('profile', { identity: { profileMode: value as Settings['identity']['profileMode'] } })
+              }
             />
           </SettingsRow>
           <SettingsRow
             label="租约上下文隔离"
-            description="每个新租约使用清空后的临时 profile，避免上一个会话的 Cookie 带到下一个会话"
+            description="新租约使用独立的临时 Profile"
+            {...feedback('lease')}
           >
             <SettingsSwitch
               checked={state.identity.leaseContexts}
               disabled={pending}
-              onCheckedChange={(checked) => save({ identity: { leaseContexts: checked } })}
+              onCheckedChange={(checked) => save('lease', { identity: { leaseContexts: checked } })}
             />
           </SettingsRow>
         </SettingsGroup>
-      </div>
+      </ScrollArea>
     </div>
   )
 }

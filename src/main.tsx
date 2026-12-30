@@ -450,7 +450,7 @@ function App() {
             className="panel browser-menu"
             arrow={false}
             aria-label="菜单"
-            finalFocus={panel === '菜单'}
+            finalFocus={!panel ? menu : false}
           >
             {panel === '出口与身份' ? (
               <EgressSettings onBack={() => show('菜单')} />

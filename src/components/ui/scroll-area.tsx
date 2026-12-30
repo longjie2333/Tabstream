@@ -70,7 +70,7 @@ export function ScrollArea({ children, axis = "vertical", fade = true, className
         style={mask ? { maskImage: mask, WebkitMaskImage: mask, maskComposite: "intersect", WebkitMaskComposite: "source-in" } : undefined}
         className={cn("min-h-0 flex-1 overscroll-contain rounded-[inherit] outline-none", viewportClassName)}
       >
-        <BaseScrollArea.Content className={cn(x ? "min-w-fit" : "min-w-0", contentClassName)}>{children}</BaseScrollArea.Content>
+        <BaseScrollArea.Content style={{ minWidth: x ? "fit-content" : 0 }} className={cn(x ? "min-w-fit" : "min-w-0", contentClassName)}>{children}</BaseScrollArea.Content>
       </BaseScrollArea.Viewport>
       {y && <ScrollBar orientation="vertical" />}
       {x && <ScrollBar orientation="horizontal" />}
