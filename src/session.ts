@@ -14,6 +14,25 @@ export function tell(title: string) {
   notifications.add({ id: title, title, timeout: 2300 })
 }
 export type FileTarget = { id: string; tab: string; multiple: boolean; accept: string; files?: File[] }
+// 写入本机剪贴板：安全上下文用异步剪贴板；普通 HTTP（如通过 IP/端口访问）退回 execCommand('copy')。
+// 两种方式都要求由用户操作触发（点击菜单或按键）。
+async function writeClipboard(text: string) {
+  if (window.isSecureContext && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return
+    } catch {}
+  }
+  const area = document.createElement('textarea')
+  area.value = text
+  area.setAttribute('readonly', '')
+  area.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none'
+  document.body.appendChild(area)
+  area.select()
+  const ok = document.execCommand('copy')
+  area.remove()
+  if (!ok) throw new Error('copy failed')
+}
 export function useSession(openFiles: (target: FileTarget) => void) {
   const canvas = useRef<HTMLCanvasElement>(null),
     ime = useRef<HTMLTextAreaElement>(null),
@@ -271,7 +290,7 @@ export function useSession(openFiles: (target: FileTarget) => void) {
           case 'copy':
             if (!m.text) return tell('请先选中要复制的内容')
             try {
-              await navigator.clipboard.writeText(m.text)
+              await writeClipboard(String(m.text))
               tell('已复制到本机')
             } catch {
               tell('无法写入剪贴板，请使用 HTTPS 并允许剪贴板权限')

@@ -174,7 +174,9 @@ function App() {
   } = useSession(openFiles)
   const [panel, show] = useState(''),
     [query, find] = useState(''),
-    [full, fullscreen] = useState(false)
+    [full, fullscreen] = useState(false),
+    [pasteOpen, setPasteOpen] = useState(false),
+    [pasteText, setPasteText] = useState('')
   const busy = state.agent || !owned
   const ready = status === 'ready'
   const home = !active?.url && !active?.error
@@ -204,13 +206,25 @@ function App() {
 
   const search = (step = 0) => send('find', { query, step })
   const reload = () => send(active?.loading ? 'stop' : 'reload')
+  // 异步剪贴板只在安全上下文（HTTPS 或 localhost）且获得授权时可用；普通 HTTP 或拒绝授权时，
+  // 退回一个临时输入框：浏览器原生粘贴事件（Ctrl+V / ⌘V）不依赖安全上下文，粘贴后再发送到远程页面。
   const paste = async () => {
-    try {
-      const text = await navigator.clipboard.readText()
-      if (text) send('text', { text })
-    } catch {
-      tell('无法读取剪贴板，请在页面上按 Ctrl+V 粘贴')
+    if (window.isSecureContext && navigator.clipboard?.readText) {
+      try {
+        const text = await navigator.clipboard.readText()
+        if (text) send('text', { text })
+        return
+      } catch {
+        // 未授权或页面未聚焦，改为手动粘贴。
+      }
     }
+    setPasteText('')
+    setPasteOpen(true)
+  }
+  const sendPasted = () => {
+    const text = pasteText
+    setPasteOpen(false)
+    if (text) send('text', { text })
   }
   useEffect(() => {
     if (panel !== '查找') return
@@ -630,6 +644,45 @@ function App() {
         />
       </div>
       {state.dialog && !busy && <Question dialog={state.dialog} key={state.dialog.id} send={send} />}
+      <Dialog
+        open={pasteOpen}
+        onOpenChange={(open) => {
+          setPasteOpen(open)
+          if (!open) setPasteText('')
+        }}
+      >
+        <DialogContent size="sm">
+          <DialogHeader>
+            <DialogTitle>粘贴到网页</DialogTitle>
+          </DialogHeader>
+          <DialogBody className="grid gap-3">
+            <DialogDescription>
+              当前页面无法直接读取本机剪贴板。请在下面的输入框中按 Ctrl+V（Mac 为 ⌘V）粘贴，再点击“粘贴到网页”。
+            </DialogDescription>
+            <textarea
+              aria-label="粘贴内容"
+              autoFocus
+              className="min-h-24 w-full resize-y rounded-lg border border-line-2 bg-frame px-3 py-2 text-[13px] text-fg outline-none focus:border-fg-3"
+              value={pasteText}
+              onChange={(e) => setPasteText(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault()
+                  sendPasted()
+                }
+              }}
+            />
+          </DialogBody>
+          <DialogFooter>
+            <Button type="button" variant="secondary" onClick={() => setPasteOpen(false)}>
+              取消
+            </Button>
+            <Button type="button" disabled={!pasteText} onClick={sendPasted}>
+              粘贴到网页
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <Dialog open={panel === '历史记录'} onOpenChange={toggle('历史记录')}>
         <HistoryList items={items} send={send} go={go} busy={busy} />
       </Dialog>
