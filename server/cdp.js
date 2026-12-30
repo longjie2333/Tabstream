@@ -72,9 +72,12 @@ export function envFor(settings, base = process.env) {
     env.LC_MESSAGES = locale.LC_MESSAGES
     // 继承环境里的 LC_ALL 会覆盖 LANG，导致界面语言与 Accept-Language 不一致。
     delete env.LC_ALL
+  } else {
+    // 留空跟随服务器环境（/etc/tabstream/env 里可能显式设置了 LANG、TZ）。
+    for (const key of ['LANG', 'LANGUAGE', 'LC_MESSAGES', 'LC_ALL']) if (base[key] !== undefined) env[key] = base[key]
   }
   if (settings?.identity?.timezone) env.TZ = settings.identity.timezone
-  else delete env.TZ
+  else if (base.TZ !== undefined) env.TZ = base.TZ
   return env
 }
 

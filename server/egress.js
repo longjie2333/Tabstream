@@ -162,6 +162,8 @@ export async function transparentStatus(env = process.env) {
   if (!tun2socksBinary(env)) return { available: false, reason: '未找到 tun2socks，请重新运行安装脚本' }
   try {
     const result = await new EgressClient(env.EGRESS_SOCKET || SOCKET).status()
+    if (result.available === false)
+      return { available: false, reason: result.error ? '透明出口网络初始化失败：' + result.error : '透明出口不可用' }
     return { available: true, uid: result.uid, tun: result.tun, running: result.running }
   } catch (error) {
     return { available: false, reason: error.message }

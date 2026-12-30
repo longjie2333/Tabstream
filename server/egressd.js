@@ -175,6 +175,8 @@ class Daemon {
   stored = new Map()
   stopping = false
 
+  networkError = ''
+
   async boot() {
     this.uid = chromeUid()
     const check = compileHostCheck(policyConfig)
@@ -184,7 +186,15 @@ class Daemon {
     })
     this.dnsPort = await this.forwarder.start()
     mkdirSync(this.root, { recursive: true, mode: 0o755 })
-    setupNetwork(this.uid, this.dnsPort)
+    try {
+      setupNetwork(this.uid, this.dnsPort)
+    } catch (error) {
+      // 容器里可能没有 /dev/net/tun 或缺少 CAP_NET_ADMIN：守护进程保持运行，但报告透明出口不可用，
+      // 避免 systemd 反复重启；策略代理模式不受影响。
+      this.networkError = error.message
+      log('透明出口不可用：', error.message)
+      return
+    }
     log('egressd ready uid=' + this.uid + ' dns=127.0.0.1:' + this.dnsPort)
   }
 
@@ -338,8 +348,17 @@ async function serve() {
       try {
         const message = JSON.parse(line)
         if (message.op === 'status')
-          reply = { ok: true, uid: daemon.uid, tun: TUN, running: !!daemon.worker, upstream: daemon.upstream ? 'set' : '' }
+          reply = {
+            ok: true,
+            uid: daemon.uid,
+            tun: TUN,
+            running: !!daemon.worker,
+            upstream: daemon.upstream ? 'set' : '',
+            available: !daemon.networkError,
+            error: daemon.networkError,
+          }
         else if (message.op === 'config') {
+          if (daemon.networkError) throw new Error(daemon.networkError)
           await daemon.configure(message.upstream)
           reply = { ok: true }
         } else if (message.op === 'stage') reply = { ok: true, ...daemon.stage(message) }
