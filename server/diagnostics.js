@@ -22,11 +22,6 @@ export function record(kind, origin, message, details = {}) {
 }
 
 export function watchNetwork(on) {
-  on('Runtime.exceptionThrown', (tab, { exceptionDetails }) => {
-    const origin = URL.parse(exceptionDetails.url || tab.url)?.origin
-    if (!origin || origin === 'null') return
-    record('脚本', origin, '未捕获异常 · 第 ' + (exceptionDetails.lineNumber + 1) + ' 行')
-  })
   on('Network.requestWillBeSent', (tab, { requestId, request, type }) => {
     if (!/^https?:\/\//i.test(request.url)) return
     const pending = (tab.requests ??= new Map())
@@ -63,5 +58,4 @@ export function watchNetwork(on) {
       },
     )
   })
-  on('Inspector.targetCrashed', (tab) => record('浏览器', URL.parse(tab.url)?.origin, '标签页崩溃'))
 }

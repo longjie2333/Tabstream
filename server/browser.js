@@ -2,11 +2,15 @@ import { existsSync, readFileSync, writeFileSync, renameSync, rmSync } from 'nod
 import { randomUUID } from 'node:crypto'
 import { Media } from './media.js'
 import { changeBookmarks, restoreBookmarks } from './bookmarks.js'
-import { pageBridge, findText } from './page.js'
+import { findText } from './page.js'
 import { parseAddress } from './security.js'
 import { resolveTarget } from './policy.js'
-import { watchNetwork } from './diagnostics.js'
+import { watchNetwork, record } from './diagnostics.js'
 import { WebAuthn } from './webauthn.js'
+import { PERMISSIONS } from './settings.js'
+
+const ZOOM_WORKER = '/tabstream-zoom.js'
+const IGNORE = () => {}
 
 const ignore = () => {}
 const allowed = /^https?:\/\//i
@@ -50,10 +54,22 @@ export class Browser {
   media = new Media(this)
   history = []
   bookmarks = []
-  constructor(cdp, dir) {
+  constructor(cdp, dir, settings) {
     this.cdp = cdp
     this.dir = dir
+    this.settings = settings
     this.webAuthn = new WebAuthn(this)
+    this.zoom = null
+    this.zoomSession = null
+    cdp.on('Target.targetCreated', ({ targetInfo }) => {
+      if (targetInfo.type === 'service_worker' && targetInfo.url.endsWith(ZOOM_WORKER)) this.connectZoom(targetInfo.targetId)
+    })
+    cdp.on('Target.detachedFromTarget', ({ sessionId }) => {
+      if (sessionId === this.zoomSession) {
+        this.zoomSession = null
+        this.zoom = null
+      }
+    })
   }
   broadcast(m) {
     for (const client of this.clients) client.send(JSON.stringify(m))
@@ -169,6 +185,8 @@ export class Browser {
       t.file = null
       t.visit = null
       t.document = frame.loaderId
+      t.world = null
+      t.worldDocument = null
       t.icon = ''
       t.pageTitle = false
       if (frame.unreachableUrl) {
@@ -189,22 +207,6 @@ export class Browser {
       if (t === this.active) this.media.restart()
       this.publish()
     })
-    on('Fetch.requestPaused', async (t, m) => {
-      const { requestId, request } = m
-      try {
-        await resolveTarget(new URL(request.url))
-      } catch (e) {
-        if (m.frameId === t.id) {
-          t.error = e.status ? e.message : '无法解析目标地址'
-          t.deniedStatus = e.status
-          t.url = request.url
-          t.retry = request.url
-          this.publish()
-        }
-        return t.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' })
-      }
-      return t.send('Fetch.continueRequest', { requestId })
-    })
     on('Page.fileChooserOpened', async (t, m) => {
       if (t !== this.active) return
       try {
@@ -224,10 +226,30 @@ export class Browser {
       ),
     )
     on('Page.javascriptDialogClosed', (t) => {
-      this.dialogs = this.dialogs.filter((d) => d.tab !== t || d.view.kind === 'permission')
+      this.dialogs = this.dialogs.filter((d) => d.tab !== t)
       this.publish()
     })
-    on('Runtime.bindingCalled', (t, m) => this.binding(t, m))
+    // 页面里没有任何注入脚本：非 HTTP(S) 链接只提示，不导航（浏览器对 mailto:/javascript:/data: 的默认行为本身有限）。
+    const nonHttp = (url) => typeof url === 'string' && url && !allowed.test(url) && !url.startsWith('about:') && !url.startsWith('chrome')
+    on('Page.frameRequestedNavigation', (t, m) => {
+      if (m.frameId !== t.id || !nonHttp(m.url)) return
+      console.warn('拒绝非 HTTP(S) 链接', m.url)
+      this.toast(t, '已阻止非 HTTP(S) 链接')
+    })
+    // 有些协议（如 javascript:、被 beforeunload 取消的导航）只发 ScheduledNavigation。
+    on('Page.frameScheduledNavigation', (t, m) => {
+      if (m.frameId !== t.id || m.reason !== 'anchorClick' || !/^(javascript|data|file|vbscript|blob):/i.test(m.url || '')) return
+      console.warn('拒绝非 HTTP(S) 链接', m.url)
+      this.toast(t, '已阻止非 HTTP(S) 链接')
+    })
+    cdp.on('Target.targetCrashed', ({ targetId }) => {
+      const tab = this.tabs.get(targetId)
+      if (tab) {
+        tab.error = '标签页已崩溃'
+        record('浏览器', URL.parse(tab.url)?.origin, '标签页崩溃')
+        this.publish()
+      }
+    })
     cdp.on('Browser.downloadWillBegin', ({ guid, suggestedFilename }) => {
       this.downloads.set(guid, {
         guid,
@@ -251,6 +273,10 @@ export class Browser {
       eventsEnabled: true,
     })
     await cdp.send('Target.setDiscoverTargets', { discover: true })
+    await this.applyPermissions()
+    // 动态修改的 document.title 不会触发 targetInfoChanged；轻量轮询标题，保证标签页标题及时更新。
+    this.titleTimer = setInterval(() => this.pollTitles(), 800)
+    this.titleTimer.unref?.()
     let saved
     try {
       saved = JSON.parse(readFileSync(this.dir + '/session.json', 'utf8'))
@@ -288,19 +314,153 @@ export class Browser {
     const { sessionId } = await this.cdp.send('Target.attachToTarget', { targetId: tab.id, flatten: true })
     tab.session = sessionId
     this.sessions.set(sessionId, tab)
+    // 只开启对页面主世界不可见的域：不调用 Runtime.enable、不 addBinding、不注入脚本、不拦截 Fetch、
+    // 不启用 Inspector。页面求值一律在隔离世界（Page.createIsolatedWorld）里进行。
     await Promise.all([
       tab.send('Page.enable'),
       tab.send('Network.enable'),
-      tab.send('Inspector.enable'),
-      tab.send('Runtime.enable'),
-      tab.send('Runtime.addBinding', { name: 'tabstreamEvent' }),
       tab.send('Page.setInterceptFileChooserDialog', { enabled: true }),
-      tab.send('Fetch.enable', { patterns: [{ resourceType: 'Document' }] }),
-      tab.send('Page.addScriptToEvaluateOnNewDocument', {
-        source: '(' + pageBridge + ')()',
-        runImmediately: true,
-      }),
     ])
+  }
+  // 从解析后的页面初始化权限策略：Browser.setPermission 不带 origin 即全局默认，原生 API 不会被改写。
+  async applyPermissions() {
+    const permissions = this.settings?.identity?.permissions || {}
+    for (const name of PERMISSIONS) {
+      const setting = permissions[name] === 'allow' ? 'granted' : 'denied'
+      await this.cdp
+        .send('Browser.setPermission', { permission: { name }, setting })
+        .catch((error) => record('权限', '', name + ' · ' + error.message))
+    }
+  }
+  async connectZoom(targetId) {
+    try {
+      const { sessionId } = await this.cdp.send('Target.attachToTarget', { targetId, flatten: true })
+      this.zoomSession = sessionId
+      await this.cdp.send('Runtime.evaluate', { expression: 'globalThis.tabstreamZoom', returnByValue: true }, sessionId)
+      this.zoom = (factor) =>
+        this.cdp
+          .send('Runtime.evaluate', { expression: 'tabstreamZoom(' + Number(factor) + ')', awaitPromise: true, returnByValue: true }, sessionId)
+          .then(() => true, () => false)
+      // 重启后新开的标签页可能继承了按站点的旧缩放：统一重置到当前缩放级别。
+      if (this.media?.zoom) await this.zoom(this.media.zoom)
+    } catch (error) {
+      if (!this.closing) record('缩放', '', '缩放扩展不可用')
+    }
+  }
+  // 不经过 Emulation：用 Chrome 自己的窗口与 page zoom 得到真实视口。
+  async prepareViewport(tab, width, height, zoom) {
+    const factor = Math.min(2, Math.max(0.5, Number(zoom) || 1))
+    if (this.zoom) await this.zoom(factor)
+    const { windowId, bounds } = await this.cdp.send('Browser.getWindowForTarget', { targetId: tab.id })
+    let inner = await this.viewport(tab)
+    if (!inner) return
+    const wantW = Math.round(width / factor) + (bounds.width - inner.width)
+    const wantH = Math.round(height / factor) + (bounds.height - inner.height)
+    if (Math.abs(wantW - bounds.width) > 1 || Math.abs(wantH - bounds.height) > 1) {
+      // 位置偏移到 (80, 60) 这类非原点坐标，避免看起来像贴在 (0,0) 的虚拟窗口。
+      await this.cdp.send('Browser.setWindowBounds', {
+        windowId,
+        bounds: { left: 80, top: 60, width: Math.max(220, wantW), height: Math.max(160, wantH) },
+      })
+      inner = (await this.viewport(tab)) || inner
+    }
+    // 屏幕装不下时窗口管理器/平台会限制尺寸：以实际视口为准，画面里不出现拉伸或黑边。
+    tab.media = { innerWidth: inner.width, innerHeight: inner.height, zoom: factor }
+  }
+  async viewport(tab) {
+    const value = await this.evaluate(
+      tab,
+      'JSON.stringify([innerWidth, innerHeight, outerWidth, outerHeight, devicePixelRatio])',
+    ).catch(() => null)
+    try {
+      const [width, height, outerWidth, outerHeight, dpr] = JSON.parse(value)
+      return { width, height, outerWidth, outerHeight, dpr }
+    } catch {
+      return null
+    }
+  }
+  // 隔离世界求值：页面脚本看不到、也改不了这个世界的全局对象；不会触发 Runtime.enable。
+  // 每次顶层文档导航（frameNavigated）都会把缓存置空：上下文 ID 在跨文档导航后失效。
+  async world(tab) {
+    if (tab.world) return tab.world
+    const { frameTree } = await tab.send('Page.getFrameTree')
+    const pending = (async () => {
+      const { executionContextId } = await tab.send('Page.createIsolatedWorld', {
+        frameId: frameTree.frame.id,
+        worldName: 'tabstream',
+        grantUniveralAccess: false,
+      })
+      return executionContextId
+    })()
+    tab.worldPromise = pending
+    try {
+      const id = await pending
+      if (tab.worldPromise === pending) tab.world = id
+      return id
+    } finally {
+      if (tab.worldPromise === pending) tab.worldPromise = null
+    }
+  }
+  async evaluate(t, expression, contextId) {
+    // 未指定上下文时在隔离世界执行；诊断等需要页面真实全局的调用传 null 走主世界（不带 contextId）。
+    const run = (id) =>
+      t.send('Runtime.evaluate', {
+        expression,
+        ...(id == null ? {} : { contextId: id }),
+        returnByValue: true,
+        awaitPromise: true,
+        silent: true,
+      })
+    try {
+      let id = contextId
+      if (id === undefined && typeof t.send === 'function' && t.id) id = await this.world(t)
+      const { result, exceptionDetails } = await run(id)
+      if (exceptionDetails && !result?.value) throw new Error(exceptionDetails.text || '页面求值失败')
+      return result?.value
+    } catch (error) {
+      if (contextId === undefined && /context/i.test(error?.message || '')) {
+        // 上下文在导航后已失效：重建一次隔离世界再试。
+        t.world = null
+        t.worldPromise = null
+        const id = await this.world(t)
+        const { result, exceptionDetails } = await run(id)
+        if (exceptionDetails && !result?.value) throw new Error(exceptionDetails.text || '页面求值失败')
+        return result?.value
+      }
+      throw error
+    }
+  }
+  // 页面诊断用：在主世界求值少量只读状态。
+  async inspect(t, expression) {
+    return this.evaluate(t, expression, null)
+  }
+  toast(tab, text) {
+    if (tab !== this.active || this.lease) return
+    this.broadcast({ type: 'toast', text })
+  }
+  async pollTitles() {
+    if (this.starting || this.cdp.closing || this.titleBusy) return
+    this.titleBusy = true
+    try {
+      await Promise.all(
+        [...this.tabs.values()]
+          .filter((t) => t.document && !t.loading)
+          .map(async (t) => {
+            const title = await this.evaluate(t, 'document.title').catch(() => null)
+            if (typeof title === 'string' && title && title !== t.title) {
+              t.title = title.slice(0, 500)
+              t.pageTitle = true
+              if (t.visit && this.history.includes(t.visit) && t.visit.title !== title) {
+                t.visit.title = title.slice(0, 500)
+                this.updateHistory(this.history)
+              }
+              this.publish()
+            }
+          }),
+      )
+    } finally {
+      this.titleBusy = false
+    }
   }
   async sync(t) {
     try {
@@ -408,10 +568,6 @@ export class Browser {
       throw e
     }
   }
-  async evaluate(t, expression, contextId) {
-    const { result } = await t.send('Runtime.evaluate', { expression, contextId, returnByValue: true })
-    return result.value
-  }
   ask(tab, kind, message, answer, initial) {
     this.dialogs.push({
       tab,
@@ -419,40 +575,6 @@ export class Browser {
       answer,
     })
     this.publish()
-  }
-  async binding(t, { payload, executionContextId }) {
-    const { cursor, editing, blocked: denied, name, id, title } = JSON.parse(payload)
-    if (typeof title === 'string' && title) {
-      t.title = title.slice(0, 500)
-      t.pageTitle = true
-      this.publish()
-    }
-    if (t === this.active) {
-      if (cursor || editing !== undefined) this.broadcast({ type: 'pointer', cursor, editing })
-      if (denied) {
-        console.warn('拒绝非 HTTP(S) 链接')
-        this.broadcast({ type: 'toast', text: '已阻止非 HTTP(S) 链接' })
-      }
-    }
-    const labels = new Map([
-      ['notifications', '发送通知'],
-      ['geolocation', '访问位置'],
-      ['camera', '使用摄像头'],
-      ['microphone', '使用麦克风'],
-    ])
-    if (!labels.has(name) || !Number.isInteger(id) || !t.url) return
-    const origin = new URL(t.url).origin
-    const source = await this.evaluate(t, 'location.origin', executionContextId)
-    if (origin !== source)
-      return this.evaluate(t, 'window.tabstreamResult(' + id + ',false)', executionContextId)
-    this.ask(t, 'permission', '允许此网站' + labels.get(name) + '？', async ({ accept }) => {
-      await this.cdp.send('Browser.setPermission', {
-        permission: { name },
-        setting: accept ? 'granted' : 'denied',
-        origin,
-      })
-      await this.evaluate(t, 'window.tabstreamResult(' + id + ',' + Boolean(accept) + ')', executionContextId)
-    })
   }
   async fileTarget(t, chooser) {
     const file = { id: randomUUID(), multiple: chooser?.mode === 'selectMultiple', accept: '' }
@@ -555,7 +677,7 @@ export class Browser {
       case 'mouse': {
         const { x, y, modifiers, button, buttons, clickCount, deltaX, deltaY, event } = m
         if (event === 'mouseWheel')
-          t.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers }).catch(ignore)
+          t.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers, pointerType: 'mouse' }).catch(ignore)
         return t.send('Input.dispatchMouseEvent', {
           type: event,
           x,
@@ -566,21 +688,28 @@ export class Browser {
           clickCount,
           deltaX,
           deltaY,
+          pointerType: 'mouse',
+          ...(event === 'mouseWheel' ? { force: 0, tangentialPressure: 0 } : {}),
         })
       }
       case 'key': {
         const { key, code, modifiers, event, text, keyCode } = m
+        // 可打印字符：在 keyDown 中带 text 会让 Chrome 自行生成 keypress/input（与真实键盘一致）。
+        const printable = event === 'keyDown' && typeof text === 'string' && text.length === 1 && !modifiers
         return t.send('Input.dispatchKeyEvent', {
           type: event,
           key,
           code,
           modifiers,
-          text,
+          ...(text !== undefined && text !== null ? { text } : {}),
+          ...(printable && key !== '\r' ? { unmodifiedText: text } : {}),
           windowsVirtualKeyCode: keyCode,
           nativeVirtualKeyCode: keyCode,
+          ...(event === 'keyDown' && keyCode === 229 ? { isKeypad: false } : {}),
         })
       }
       case 'text':
+        // 粘贴/输入法上屏等没有逐键事件的文本。
         return t.send('Input.insertText', { text: m.text })
       case 'copy':
         return {

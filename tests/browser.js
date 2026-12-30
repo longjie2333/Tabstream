@@ -150,6 +150,7 @@ try {
     '进入全屏',
     '历史记录',
     '访问诊断',
+    '出口与身份',
   ])
   await click('提高画质')
   await btn('画质 85%').waitFor()
@@ -471,14 +472,28 @@ try {
   await page.locator('[role=dialog] input').fill('confirmed')
   await click('确定')
   await title('confirmed')
-  for (const [choice, expected] of [
-    ['拒绝', 'denied'],
-    ['允许', 'granted'],
+  // 站点权限由「菜单 → 出口与身份」在浏览器层设置（Browser.setPermission），不再弹窗或改写页面 API。
+  await menu('出口与身份')
+  await page.locator('.egress-panel .egress-body').waitFor()
+  for (const [value, expected] of [
+    ['allow', 'granted'],
+    ['deny', 'denied'],
   ]) {
+    await page.getByRole('combobox', { name: '通知', exact: true }).click()
+    await page.getByRole('option', { name: value === 'allow' ? '允许' : '拒绝', exact: true }).click()
+    await until(
+      async () => {
+        const res = await fetch(base + '/api/egress', { headers })
+        return (await res.json()).identity.permissions.notifications === value
+      },
+      'permission ' + value,
+    )
     check([current], 'Notification.requestPermission().then(value=>document.title=value);true')
-    await click(choice)
     await title(expected)
   }
+  await click('返回菜单')
+  await page.keyboard.press('Escape')
+  await page.locator('.browser-menu').waitFor({ state: 'hidden' })
   await point(155)
   await until(async () => (await tabs()).tabs.length === 10, 'popup')
   await until(async () => (await tabUrl()).endsWith('popup'), 'popup URL')

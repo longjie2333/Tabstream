@@ -158,7 +158,7 @@ export function SettingsRow({
   description,
   badge,
   status: statusProp,
-  errorText = "Couldn’t save this change.",
+  errorText = "未能保存此更改。",
   onRetry,
   disabled = false,
   savedFor,
@@ -233,7 +233,7 @@ export function SettingsRow({
                       "after:absolute after:-inset-x-1 after:-inset-y-3 after:content-[''] pointer-fine:after:hidden",
                     )}
                   >
-                    Try again
+                    重试
                   </button>
                 )}
               </p>
@@ -245,7 +245,7 @@ export function SettingsRow({
   );
 }
 
-const statusText: Record<Exclude<SaveStatus, "idle">, string> = { saving: "Saving", saved: "Saved", error: "Not saved" };
+const statusText: Record<Exclude<SaveStatus, "idle">, string> = { saving: "保存中", saved: "已保存", error: "未保存" };
 
 // Sits on the label line, so the news is next to the thing it's about and nothing below it moves.
 function StatusMark({ status, reduce }: { status: SaveStatus; reduce: boolean }) {

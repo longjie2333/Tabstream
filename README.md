@@ -1,6 +1,8 @@
 # Tabstream
 
-单实例远程 Chromium。Linux 下由 `xvfb-run` 为有头 Chromium 自动分配独立的 X11 显示器和 Xauthority，屏幕为 1920 × 1080、24 位色，仅监听本机 Unix 套接字。Node.js 通过 CDP 控制页面，前端通过 WebSocket 接收当前标签的画面。网页视口随客户端尺寸和缩放调整。支持 H.264 和 JPEG，自动模式会检查 WebCodecs 能力。
+单实例远程 Chromium。Linux 下由 `xvfb-run` 为有头 Chromium 自动分配独立的 X11 显示器和 Xauthority，屏幕为 1920 × 1080、24 位色，仅监听本机 Unix 套接字。没有窗口管理器或桌面面板，Chrome 以真实窗口运行，`_NET_WORKAREA` 标记可用区域，窗口尺寸与页面缩放通过浏览器原生接口调整。Node.js 通过 CDP 控制页面，前端通过 WebSocket 接收当前标签的画面。网页视口随客户端尺寸和缩放调整。支持 H.264 和 JPEG，自动模式会检查 WebCodecs 能力。
+
+CDP 只使用 `Page`、`Network`、`Log`、`Input`、`Target`、`Browser`、`Emulation` 等常规域，不启用 `Runtime`、`Inspector`、`Fetch`，也不注入脚本或绑定对象。调试端口固定为 `CDP_PORT`（默认 9222）并只监听 `127.0.0.1`，`navigator.webdriver` 为 `false`。读取页面状态和查找均在独立的隔离世界（isolated world）中执行，页面主世界看不到相关全局对象。
 
 ## 安装与升级
 
@@ -15,6 +17,8 @@ sudo cat /etc/tabstream/token
 在服务器上访问 <http://127.0.0.1:8787/> 并输入令牌。首次访问也可以使用 `/?token=<令牌>`，服务器换发 30 天 Cookie 并跳转至根路径。公网使用支持 WebSocket 的 HTTPS 反向代理，保留原始 Host，覆盖 X-Forwarded-Proto 为 https，并在代理日志中省略查询参数。代理目标为 `127.0.0.1:8787`，CDP 在 `127.0.0.1:9222`。普通公网 HTTP 下浏览器一般使用 JPEG，剪贴板 API 也受安全上下文限制。
 
 重复运行安装脚本会升级程序，核验健康检查、PID 和启动时间。程序在 `/opt/tabstream/app`，配置在 `/etc/tabstream/env`，默认数据目录为 `/var/lib/tabstream`。配置项包括 `HOST`、`PORT`、`CDP_PORT`、`CHROME`、`DATA_DIR` 和 `TOKEN_FILE`。安装了 cloudflared 且已有 `/etc/tabstream/cloudflared.yml` 时，脚本会注册隧道服务。缺少 systemd 时使用 nohup，并在有 cron 的环境中写入开机任务。
+
+安装脚本还会为透明出口创建 `tabstream-chrome` 系统用户、下载 tun2socks、安装 `scripts/egressd.sh` 并注册 `tabstream-egress.service`（以 root 运行 `server/egressd.js`，控制套接字为 `/run/tabstream-egress/ctl.sock`）。安装结束时打印“透明出口：可用/不可用”。透明出口依赖 `ip`、`iptables`/`ip6tables`、`xprop`（`x11-utils`）和 tun2socks，缺失时仍可使用策略代理模式。卸载脚本会停止该服务并清理 `tun0`、路由表 100、`ip rule` 与带 `tabstream-egress` 注释的防火墙规则。
 
 卸载执行 `sudo bash /opt/tabstream/uninstall.sh`。配置、令牌、Profile、会话和传输文件保留在配置与数据目录。
 
@@ -68,15 +72,34 @@ sudo cat /etc/tabstream/token
 sudo -u tabstream env ACCESS_POLICY=/etc/tabstream/access.json /opt/tabstream/runtime/bin/node /opt/tabstream/app/server/policy.js && sudo systemctl restart tabstream
 ```
 
+## 出口与身份
+
+“菜单 → 出口与身份”集中设置浏览器对外呈现的网络与身份环境，设置保存在数据目录的 `settings.json`，不再写死在代码里。也可以通过 `GET /api/egress` 读取、`POST /api/egress` 修改（字段同界面，见下方 Agent API）。
+
+- **网络出口**：`策略代理`（默认，跨平台）或 `透明出口`（仅 Linux）。两者都可以填写上游代理 `socks5://`、`socks5h://` 或 `http://`（可含用户名口令，读取时只返回掩码）。上游地址为空时直连。上游口令不回显：提交时不带 `upstream` 字段则保留原值，传空字符串清除。
+- **策略代理模式**：Chrome 通过 `--proxy-server` 使用本机策略代理，代理先按“访问策略”校验域名与解析地址，再经上游代理隧道（HTTP CONNECT 或 SOCKS5）连接目标 IP。启用上游时 DNS 查询也经上游的 TCP 53 完成。此模式会带有代理相关启动参数，作为兜底。
+- **透明出口模式**：Chrome 以 `tabstream-chrome` 用户运行，不传 `--proxy-server`、不传 `--force-webrtc-ip-handling-policy`。root 守护进程 `server/egressd.js` 负责：
+  - 用 `ip tuntap` 创建 `tun0`，`ip rule` 按 Chrome 的 UID 把默认路由指向路由表 100，`tun2socks`（`-fwmark 0x5453`，自身流量带 `SO_MARK` 绕过规则）把 TCP/UDP 转给上游 `socks5://`/`http://`，未配置上游时为 `direct://`；
+  - `iptables` 把 Chrome UID 的 53 端口 DNAT 到本机 DNS 转发器，拒绝该 UID 访问回环、私网及保留网段，`ip6tables` 拒绝该 UID 的 IPv6；
+  - 本机 DNS 转发器（UDP/TCP `127.0.0.1` 随机端口）经上游或系统解析器查询，并用访问策略校验应答，命中拒绝规则时返回 NXDOMAIN 并记入访问诊断；
+  - 以 `tabstream-chrome` 身份启动 `xvfb-run` 和 Chrome，Profile 位于 `/var/lib/tabstream-chrome/profile`，扩展先复制到 `/run/tabstream-egress/stage-<token>/` 只读目录。
+- **身份环境**：`时区`（IANA 名称，如 `Europe/Berlin`，空为跟随服务器）、`语言`（BCP 47，如 `de-DE`）。语言同时设置 `--accept-lang`、`LANG`/`LANGUAGE`/`LC_MESSAGES`，浏览器界面语言与 `Accept-Language` 随之对齐。
+- **站点权限**：通知、地理位置、摄像头、麦克风四项，默认全部拒绝。通过 `Browser.setPermission` 设为浏览器级默认值，页面内 `Notification.permission`、`navigator.permissions.query` 与请求结果都会反映该设置。
+- **Profile 隔离**：`持久`（默认）或 `临时`（每次启动清空 Profile）；`租约上下文隔离` 开启后，每次新租约都会以临时 Profile 重启浏览器，不同租约之间不共享 Cookie、存储与登录态。
+
+权限与租约上下文隔离修改后立即对当前浏览器生效。出口模式、上游代理、时区、语言或 Profile 模式的更改需要重启 Tabstream 服务后生效，界面会显示“已保存……需要重启 Tabstream 服务后生效”。在 macOS 等非 Linux 环境选择透明出口会返回“透明出口不可用”。
+
 ## 访问诊断
 
-打开“菜单 → 访问诊断”查看浏览器版本、显示环境、当前页 Cookie 开关和本地存储可读性。点击刷新读取最新数据。诊断记录覆盖全部标签，包含策略命中、被拒绝的解析地址、DNS、连接及 TLS 错误、脚本异常、HTTP 错误、网站验证及可用的 Ray ID。近两秒内连续重复的事件合并计数。仅在内存中保留最近 100 条，重启清空。网址仅记录来源，省略路径、查询、Cookie 和请求正文。
+打开“菜单 → 访问诊断”查看浏览器版本、显示环境、当前页 Cookie 开关和本地存储可读性，以及当前出口模式、时区和语言。点击刷新读取最新数据。诊断记录覆盖全部标签，包含策略命中、被拒绝的解析地址、DNS、连接及 TLS 错误、HTTP 错误、网站验证及可用的 Ray ID。由于不再启用 `Runtime` 域，诊断不包含页面脚本异常。近两秒内连续重复的事件合并计数。仅在内存中保留最近 100 条，重启清空。网址仅记录来源，省略路径、查询、Cookie 和请求正文。
 
 ## 界面
 
 - 单击标签切换页面。当前标签展开显示连接状态和网址或搜索词。通过地址栏或首页搜索后，再次单击当前标签或按 Ctrl+L 可直接编辑原搜索词。直接打开链接时显示完整网址。按 Enter 前往，按 Esc 或移开焦点取消编辑。双击顶部空白处会新建标签并聚焦输入框。
 - 点击右上角的延迟数值查看性能统计。帧龄记录最近一帧从捕获到绘制的估计耗时，静止后帧率和媒体码率会回落至 0。
-- 打开菜单即可调整传输模式、画质、页面缩放和滚动预测，也可查找页面内容或查看历史记录。历史记录按最近访问时间去重，最多 200 条。删除会同步更新地址建议。旧版仅含网址的记录归入“更早”。
+- 打开菜单即可调整传输模式、画质、页面缩放和滚动预测，也可查找页面内容或查看历史记录。历史记录按最近访问时间去重，最多 200 条。删除会同步更新地址建议。旧版仅含网址的记录归入“更早”。“出口与身份”为二级菜单，点“返回菜单”回到主菜单。
+- 页面内点击 `mailto:`、`javascript:`、`data:` 等非 HTTP(S) 链接会被拦截并提示“已阻止非 HTTP(S) 链接”。标签页崩溃会提示并记入访问诊断。
+- 权限请求不再弹出页面内对话框，结果由“出口与身份 → 站点权限”决定。
 - 点击远程网页的文件选择框后，可在上传窗口选择、粘贴或拖入文件。窗口沿用网页的单选、多选和文件类型限制，默认单选且允许所有类型。上传进度按文件显示。直接拖到页面时使用第一个可用的文件框。
 - “下载”列出下载任务。已完成的下载随会话保存，点击文件可保存到本机。删除下载会取消进行中的任务并删除服务器上的文件。
 - 在“收藏夹”中收藏或取消收藏当前页，Ctrl+D 可直接收藏。进入文件夹后可继续新建子文件夹。拖动收藏或文件夹可排序，拖到文件夹中央可移入，拖到返回按钮可移出。聚焦拖动手柄后可用上下键排序。编辑时可更改名称、网址和所在文件夹。搜索覆盖全部层级，收藏独立于历史记录保存在服务端。
@@ -102,8 +125,10 @@ Chromium 上游从 M160 起默认启用 WebAuthn 远程桌面设备级策略支�
 
 | 请求 | 用途 |
 | --- | --- |
-| `GET /api/health` | 返回 ok、cdp、display、pid 和 started |
-| `GET /api/diagnostics` | 获取浏览器、当前页存储状态和最近访问事件 |
+| `GET /api/health` | 返回 ok、cdp、display、pid、started，以及当前出口模式 `egress` 和透明出口可用性 `egressInfo` |
+| `GET /api/egress` | 读取出口与身份设置（上游口令只返回掩码）、当前生效模式 `activeMode`、`restartRequired` 与透明出口状态 |
+| `POST /api/egress` | 修改出口与身份设置，字段为 `egress:{mode,upstream?}` 和 `identity:{timezone,locale,permissions,profileMode,leaseContexts}`；校验失败返回 400 和中文错误信息 |
+| `GET /api/diagnostics` | 获取浏览器、当前页存储状态、出口与时区语言和最近访问事件 |
 | `GET /api/tabs` | 获取标签、活动 ID、下载和待处理弹窗 |
 | `GET /api/screenshot` | 活动页面 PNG |
 | `POST /api/lease` | 发送 `{}` 获取 lease，后续控制请求携带 `X-Lease: <lease>` |
@@ -129,7 +154,7 @@ Chromium 上游从 M160 起默认启用 WebAuthn 远程桌面设备级策略支�
 
 ## 开发与验收
 
-本地构建需要 Node.js 22.12+。在 Linux 上启动还需要 Chromium、xvfb、xauth 和带 libx264 的 FFmpeg。请以普通用户运行 `npm start`。
+本地构建需要 Node.js 22.12+。在 Linux 上启动还需要 Chromium、xvfb、xauth 和带 libx264 的 FFmpeg。请以普通用户运行 `npm start`。`npm test` 包含 `tests/egress.test.js`，覆盖上游代理（HTTP CONNECT 与 SOCKS5）、DNS 线格式与转发器、设置校验与持久化、防火墙规则与启动参数、`Browser.attach` 不启用敏感 CDP 域以及浏览器级权限设置。
 
 ```bash
 npm ci

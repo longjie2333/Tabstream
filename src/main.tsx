@@ -21,6 +21,8 @@ import {
   ClipboardPaste,
   History,
   RotateCcw,
+  ChevronRight,
+  Globe,
 } from 'lucide-react'
 import { ActionTooltip, IconButton, IconButtonProvider, Keys } from '@/components/ui/icon-button'
 import { Button, buttonVariants } from '@/components/ui/button'
@@ -54,6 +56,7 @@ import { ErrorState } from '@/components/ui/error-state'
 import { Banner, BannerAction } from '@/components/ui/banner'
 import { TopLoader } from '@/components/ui/top-loader'
 import { Home } from './home'
+import { EgressSettings } from './egress'
 import { notifications, tell, useSession, type FileTarget } from './session'
 import type { Prompt, Send } from './stream'
 import './style.css'
@@ -113,11 +116,13 @@ function MenuAction({
   icon,
   children,
   shortcut,
+  hint,
   onClick,
 }: {
   icon: ReactNode
   children: string
   shortcut?: string
+  hint?: ReactNode
   onClick: () => void
 }) {
   return (
@@ -125,11 +130,13 @@ function MenuAction({
       type="button"
       className={buttonVariants({ variant: 'ghost' }) + ' menu-action'}
       aria-label={children}
+      aria-haspopup={hint ? 'menu' : undefined}
       onClick={onClick}
     >
       {icon}
       {children}
       {shortcut && <Keys keys={shortcut} className="ml-auto" />}
+      {hint && <span className="ml-auto flex items-center text-fg-3">{hint}</span>}
     </button>
   )
 }
@@ -262,6 +269,9 @@ function App() {
   })
   const toggle = (name: string) => (open: boolean) =>
     show((current) => (open ? name : current === name ? '' : current))
+  // 二级菜单：仍在「菜单」这个弹层里，只是换了一页内容；关闭弹层或返回键回到主菜单。
+  const menuPanel = panel === '菜单' ? '菜单' : panel === '出口与身份' ? '菜单' : ''
+  const menuToggle = (open: boolean) => show((current) => (open ? (current === '出口与身份' ? current : '菜单') : current === '菜单' || current === '出口与身份' ? '' : current))
   useEffect(() => {
     if (state.dialog || busy || !ready) show('')
   }, [state.dialog?.id, busy, ready])
@@ -408,7 +418,7 @@ function App() {
             </ScrollArea>
           </PopoverContent>
         </Popover>
-        <Popover open={panel === '菜单'} onOpenChange={toggle('菜单')}>
+        <Popover open={!!menuPanel} onOpenChange={menuToggle}>
           <span ref={menuAnchor} className="inline-flex shrink-0">
             <PopoverTrigger
               ref={menu}
@@ -428,6 +438,9 @@ function App() {
             aria-label="菜单"
             finalFocus={panel === '菜单'}
           >
+            {panel === '出口与身份' ? (
+              <EgressSettings onBack={() => show('菜单')} />
+            ) : (
             <ScrollArea contentClassName="p-1.5">
               <MenuAction icon={<Search />} shortcut="Ctrl F" onClick={() => show('查找')}>
                 查找
@@ -460,6 +473,9 @@ function App() {
               </MenuAction>
               <MenuAction icon={<Activity />} onClick={() => show('访问诊断')}>
                 访问诊断
+              </MenuAction>
+              <MenuAction icon={<Globe />} onClick={() => show('出口与身份')} hint={<ChevronRight />}>
+                出口与身份
               </MenuAction>
               <div className="preferences">
                 <label>传输模式</label>
@@ -529,6 +545,7 @@ function App() {
                 </SettingsRow>
               </div>
             </ScrollArea>
+            )}
           </PopoverContent>
         </Popover>
       </div>
