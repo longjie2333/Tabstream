@@ -116,7 +116,7 @@ export class Protocol extends EventEmitter {
       if (this.stopped) return
       this.stopped = true
       process.off('exit', stopOnce)
-      stop()
+      return stop()
     }
     process.once('exit', stopOnce)
     this.stop = stopOnce
@@ -140,6 +140,11 @@ export class Protocol extends EventEmitter {
         await once(this.ws, 'open')
         this.ws.on('error', () => this.ws.terminate())
         this.ws.once('close', () => {
+          for (const request of this.pending.values()) {
+            clearTimeout(request.timer)
+            request.reject(new Error('浏览器连接已关闭'))
+          }
+          this.pending.clear()
           if (!this.closing) stop()
         })
         return
@@ -152,7 +157,14 @@ export class Protocol extends EventEmitter {
   async launchDirect({ dir, port, chrome, settings, upstream, xvfb, screen, ephemeral }) {
     // 上游存在时：DNS 也经上游（TCP 53），校验后再经上游 CONNECT 到已校验的 IP，避免本机 DNS 泄漏。
     const resolve = upstream ? compilePolicy(policyConfig, createLookup(upstream)) : resolveTarget
-    const proxyPort = await proxy({ upstream, resolve })
+    let proxyServer
+    const proxyPort = await proxy({
+      upstream,
+      resolve,
+      onListen: (server) => {
+        proxyServer = server
+      },
+    })
     const profile = dir + '/profile' + (ephemeral ? '-ephemeral' : '')
     if (ephemeral) rmSync(profile, { recursive: true, force: true })
     const args = chromeArgs({ port, linux: xvfb, settings, proxyPort, profile })
@@ -169,6 +181,8 @@ export class Protocol extends EventEmitter {
       : spawn(chrome, args, { stdio: 'ignore', env })
     // xvfb-run owns both the X server and Chrome. Stop the entire group on startup/CDP failures.
     const stop = () => {
+      proxyServer.close()
+      proxyServer.closeAllConnections()
       if (!child.pid || child.exitCode !== null || child.signalCode) return
       if (!xvfb) return child.kill()
       try {
@@ -243,10 +257,11 @@ export class Protocol extends EventEmitter {
       }
     }, 500)
     monitor.unref()
-    return () => {
+    return async () => {
       clearInterval(monitor)
-      client.kill(pid)
-      client.release(token)
+      await client.kill(pid)
+      await client.release(token)
+      this.exited = true
     }
   }
   send(method, params = {}, sessionId) {

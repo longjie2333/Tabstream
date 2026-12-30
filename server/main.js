@@ -44,11 +44,17 @@ function updateWebAuthn() {
 }
 const wsClients = new Set()
 async function startBrowser(instanceDir, instanceSettings) {
-  launchDir = instanceDir
-  launchSettings = instanceSettings
   const protocol = new Protocol()
-  await protocol.launch(instanceDir, process.env.CDP_PORT || 9222, instanceSettings)
-  const instance = new Browser(protocol, instanceDir, instanceSettings)
+  let instance
+  try {
+    await protocol.launch(instanceDir, process.env.CDP_PORT || 9222, instanceSettings)
+    instance = new Browser(protocol, instanceDir, instanceSettings)
+    instance.media.generation = (browser?.media.generation || 0) + 1
+    await instance.start()
+  } catch (error) {
+    await stopBrowser(instance || { cdp: protocol }).catch(() => {})
+    throw error
+  }
   instance.onFile = (message) => {
     if (!instance.lease) controller?.send(JSON.stringify(message))
   }
@@ -60,16 +66,27 @@ async function startBrowser(instanceDir, instanceSettings) {
       process.exit(1)
     })
   })
-  await instance.start()
-  // 把已有前端连接接到新实例上，并通知它们重连（会重新收到 hello/state）。
+  launchDir = instanceDir
+  launchSettings = instanceSettings
+  // 保持连接，重新发送会话状态，客户端清除旧标签和帧的待确认状态。
   const old = browser
   cdp = protocol
   browser = instance
   for (const client of wsClients) {
     browser.clients.add(client)
     try {
-      client.send(JSON.stringify({ type: 'control', owned: client === controller }))
-      client.send(JSON.stringify({ type: 'reset' }))
+      client.inFlight = []
+      client.pendingBytes = 0
+      client.send(
+        JSON.stringify({
+          type: 'hello',
+          client: client.clientId,
+          owned: client === controller,
+          history: browser.history,
+          bookmarks: browser.bookmarks,
+        }),
+      )
+      client.send(JSON.stringify(browser.state()))
     } catch {}
   }
   if (old) old.cdp.closing = true
@@ -81,23 +98,60 @@ async function stopBrowser(instance) {
   const protocol = instance.cdp
   protocol.closing = true
   clearInterval(instance.titleTimer)
-  protocol.stop?.()
+  clearTimeout(instance.saveTimer)
+  instance.webAuthn?.setController(undefined)
+  instance.media?.encoder?.close()
+  clearTimeout(instance.media?.idle)
+  clearTimeout(instance.media?.h264Timer)
+  for (const client of instance.clients || []) clearTimeout(client.jpegTimer)
+  instance.clients?.clear()
+  if (protocol.ws?.readyState === 1) await protocol.send('Browser.close').catch(() => {})
+  await protocol.stop?.()
   protocol.ws?.close()
+  if (!protocol.stop) return
   for (let i = 0; i < 80; i++) {
-    if (protocol.exited || protocol.ws?.readyState === 3) break
+    if (protocol.exited) break
     await new Promise((resolve) => setTimeout(resolve, 100))
   }
+  if (protocol.stop && !protocol.exited) throw new Error('浏览器尚未退出，请重试')
 }
 // 用新的设置重启浏览器实例（保持前端 WS 连接不断开）。顺序执行，避免并发切换。
 let switching = Promise.resolve()
 function restartBrowser(instanceDir = launchDir, instanceSettings = launchSettings) {
   const run = async () => {
+    if (!browser.cdp.closing) browser.save()
     await stopBrowser(browser)
     await startBrowser(instanceDir, instanceSettings)
     return browser
   }
   switching = switching.then(run, run)
   return switching
+}
+let applyingRestart
+function applySettings() {
+  if (applyingRestart) return applyingRestart
+  const next = settings
+  applyingRestart = (async () => {
+    if (next.egress.mode === 'transparent') {
+      const status = await transparentStatus()
+      if (!status.available) throw new Error('透明出口不可用：' + status.reason)
+    }
+    const previous = launchedSettings
+    try {
+      await restartBrowser(dir, next)
+      launchedSettings = next
+    } catch (error) {
+      // 启动失败时恢复原设置，保存的待应用配置仍可修改或重试。
+      await restartBrowser(dir, previous).catch((recovery) => {
+        console.error('恢复浏览器失败', recovery.message)
+      })
+      throw error
+    }
+    return egressState()
+  })().finally(() => {
+    applyingRestart = null
+  })
+  return applyingRestart
 }
 await startBrowser(dir, settings)
 const started = new Date().toISOString()
@@ -215,6 +269,21 @@ async function route(req, res) {
     return sendFile(res, 'dist/index.html', valid ? 200 : 401)
   }
   if (!valid) return json(res, { error: '请使用访问令牌登录' }, 401)
+  if (path === '/api/restart') {
+    if (req.method !== 'POST') {
+      res.setHeader('Allow', 'POST')
+      return res.writeHead(405).end()
+    }
+    if (browser.lease || (controller && !human(req) && req.headers.authorization !== 'Bearer ' + token))
+      return json(res, { error: '需要浏览器控制权' }, 409)
+    try {
+      return json(res, await applySettings())
+    } catch (error) {
+      return json(res, { error: '重启失败：' + error.message }, 503)
+    }
+  }
+  if (applyingRestart && req.method === 'POST')
+    return json(res, { error: '浏览器正在重启，请稍后重试' }, 503)
   if (path === '/api/diagnostics') {
     const { product } = await cdp.send('Browser.getVersion')
     const page = browser.active
@@ -437,6 +506,7 @@ wss.on('connection', (ws, req) => {
       m = JSON.parse(data)
       if (m.type === 'received') return browser.media.received(ws)
       if (m.type === 'ping') return send({ type: 'pong', time: m.time, server: Date.now() })
+      if (applyingRestart) return
       if (m.type === 'passkeyConfig') {
         ws.passkeys = m.enabled === true && req.headers.origin?.startsWith('https://')
         ws.platform = m.platform === true

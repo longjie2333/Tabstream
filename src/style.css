@@ -283,22 +283,22 @@ input::placeholder {
   max-height: min(var(--available-height), 560px);
   min-height: 0;
 }
-.egress-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 8px 8px;
-  border-bottom: 1px solid var(--line-2);
-  font-size: 13px;
-}
-.egress-head strong {
+.restart-label {
   display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-weight: 500;
+  align-items: baseline;
+  gap: 2px;
+}
+.restart-label sup {
+  position: relative;
+  top: -0.35em;
+  font-size: 10px;
+  line-height: 0;
+  color: var(--fg-3);
+}
+.egress-scroll {
+  flex: 1;
 }
 .egress-body {
-  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -311,7 +311,38 @@ input::placeholder {
 .egress-body [data-status] {
   padding: 7px 10px;
 }
-.egress-notice,
+.egress-body [data-status] > div:first-child {
+  flex-wrap: nowrap;
+  column-gap: 8px;
+}
+.egress-body [data-status] > div:first-child > div:first-child {
+  flex-basis: 0;
+}
+.egress-body [data-status] > div:first-child > div:last-child {
+  max-width: 65%;
+}
+.egress-body [data-slot='input'] {
+  max-width: 100%;
+}
+.egress-body .egress-field > div:first-child {
+  align-items: stretch;
+  flex-direction: column;
+  row-gap: 8px;
+}
+.egress-body .egress-field > div:first-child > div:last-child {
+  width: 100%;
+  max-width: none;
+  margin-left: 0;
+}
+.egress-field p {
+  overflow-wrap: anywhere;
+}
+.egress-proxy-controls {
+  display: flex;
+  min-width: 0;
+  width: 100%;
+  gap: 8px;
+}
 .egress-error,
 .egress-status {
   margin: 0;
