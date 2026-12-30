@@ -453,7 +453,7 @@ function App() {
             finalFocus={!panel ? menu : false}
           >
             {panel === '出口与身份' ? (
-              <EgressSettings onBack={() => show('菜单')} />
+              <EgressSettings onBack={() => show('菜单')} clientId={clientId} />
             ) : (
             <ScrollArea contentClassName="p-1.5">
               <MenuAction icon={<Search />} shortcut="Ctrl F" onClick={() => show('查找')}>

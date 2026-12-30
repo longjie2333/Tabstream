@@ -20,11 +20,13 @@ try {
   const errors = []
   page.on('pageerror', (error) => errors.push(error.message))
   let saved = defaultSettings()
-  const launched = structuredClone(saved)
+  let launched = structuredClone(saved)
   let failLoad = true
   let loads = 0
   let nextSave
   let socket
+  let nextRestart
+  let restarts = 0
   const submissions = []
   const state = {
     type: 'state',
@@ -54,8 +56,17 @@ try {
     if (path === '/api/health') return route.fulfill({ json: { ok: true } })
     if (path === '/api/diagnostics') return route.fulfill({ json: { events: [] } })
     if (path === '/api/suggest') return route.fulfill({ json: [] })
-    if (path !== '/api/egress') return route.fulfill({ status: 404 })
-    if (route.request().method() === 'GET') {
+    if (path === '/api/restart') {
+      assert.equal(route.request().method(), 'POST')
+      assert.equal(route.request().headers()['x-client'], 'ui-test')
+      restarts++
+      const response = nextRestart
+      nextRestart = undefined
+      if (response && (await response) !== 200)
+        return route.fulfill({ status: 503, json: { error: '重启失败，请重试' } })
+      launched = structuredClone(saved)
+    } else if (path !== '/api/egress') return route.fulfill({ status: 404 })
+    else if (route.request().method() === 'GET') {
       loads++
       if (failLoad) return route.fulfill({ status: 500, json: { error: '读取失败' } })
     } else {
@@ -92,7 +103,7 @@ try {
   const row = (name) =>
     page
       .locator('.egress-body [data-status]')
-      .filter({ has: page.locator('label', { hasText: new RegExp('^' + name + '$') }) })
+      .filter({ has: page.locator('label', { hasText: new RegExp('^' + name + '\\*?$') }) })
   const waitStatus = (name, status) =>
     row(name)
       .and(page.locator('[data-status=' + status + ']'))
@@ -151,11 +162,17 @@ try {
   })
   assert.ok(Math.abs(backOffset) < 1, 'back icon and text alignment')
 
-  await page.getByRole('combobox', { name: '出口模式', exact: true }).click()
+  assert.equal(await page.locator('.restart-label sup').count(), 5)
+  assert.equal(
+    await page.locator('.egress-body section > header p').count(),
+    1,
+    'only permission group has descriptive text',
+  )
+  assert.equal(await row('出口模式').locator('p').count(), 0, 'mode description removed')
+  await row('出口模式').getByRole('combobox').click()
   await page.getByRole('option', { name: '透明出口', exact: true }).click()
   await waitStatus('出口模式', 'saved')
-  await page.getByText('当前使用策略代理', { exact: true }).waitFor()
-  await page.getByText('配置已保存，重启 Tabstream 服务后生效。', { exact: true }).waitFor()
+  assert.equal(await button('重启浏览器').getAttribute('data-variant'), 'primary')
   assert.equal(saved.egress.mode, 'transparent')
 
   let finish = holdSave()
@@ -206,6 +223,23 @@ try {
   assert.equal(await field('时区').inputValue(), 'Asia/Tokyo')
   assert.equal(saved.identity.timezone, 'Asia/Shanghai')
   await button('应用').click({ trial: true })
+  let finishRestart
+  nextRestart = new Promise((resolve) => {
+    finishRestart = resolve
+  })
+  await button('重启浏览器').click()
+  await page.waitForFunction(
+    () => document.querySelector('[aria-label=重启浏览器]').getAttribute('aria-busy') === 'true',
+  )
+  assert.equal(await button('应用').isDisabled(), true)
+  finishRestart(503)
+  await button('重试重启').waitFor()
+  await button('重试重启').click()
+  await page.waitForFunction(
+    () => document.querySelector('[aria-label=重启浏览器]').getAttribute('data-variant') === 'ghost',
+  )
+  assert.equal(restarts, 2)
+  assert.equal(await field('时区').inputValue(), 'Asia/Tokyo', 'restart preserves unsubmitted draft')
 
   for (const [width, height] of [
     [1440, 900],
@@ -234,6 +268,16 @@ try {
     )
     assert.ok(layout.left >= 0 && layout.right <= width, 'panel fits viewport at ' + width)
     assert.ok(layout.header >= 40, 'header retains height at ' + width)
+    const centers = await page.locator('.egress-head').evaluate((element) =>
+      [...element.children].map((child) => {
+        const rect = child.getBoundingClientRect()
+        return rect.y + rect.height / 2
+      }),
+    )
+    assert.ok(
+      Math.max(...centers) - Math.min(...centers) < 1,
+      'header controls vertically centered at ' + width,
+    )
     for (const permission of ['通知', '位置', '摄像头', '麦克风']) {
       const bounds = await row(permission).boundingBox()
       assert.ok(bounds.height <= 50, permission + ' remains compact at ' + width)

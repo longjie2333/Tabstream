@@ -87,7 +87,7 @@ sudo -u tabstream env ACCESS_POLICY=/etc/tabstream/access.json /opt/tabstream/ru
 - **站点权限**：通知、地理位置、摄像头、麦克风四项，默认全部拒绝。通过 `Browser.setPermission` 设为浏览器级默认值，页面内 `Notification.permission`、`navigator.permissions.query` 与请求结果都会反映该设置。
 - **Profile 隔离**：`持久`（默认）或 `临时`（每次启动清空 Profile）；`租约上下文隔离` 开启后，每次新租约都会以临时 Profile 重启浏览器，不同租约之间不共享 Cookie、存储与登录态。
 
-权限与租约上下文隔离修改后立即对当前浏览器生效。出口模式、上游代理、时区、语言或 Profile 模式的更改需要重启 Tabstream 服务后生效，界面会显示“已保存……需要重启 Tabstream 服务后生效”。在 macOS 等非 Linux 环境选择透明出口会返回“透明出口不可用”。
+权限与租约上下文隔离修改后立即对当前浏览器生效。出口模式、上游代理、时区、语言和 Profile 模式旁的星号表示更改后需要重启浏览器。保存后点击页头“重启”应用设置，按钮在有待应用配置时高亮。重启期间暂停控制操作，完成后恢复标签、历史和收藏。启动失败时尝试恢复原设置，页面保留错误和重试入口。临时 Profile 会清空登录态。在 macOS 等非 Linux 环境选择透明出口会返回“透明出口不可用”。
 
 ## 访问诊断
 
@@ -128,6 +128,7 @@ Chromium 上游从 M160 起默认启用 WebAuthn 远程桌面设备级策略支�
 | `GET /api/health` | 返回 ok、cdp、display、pid、started，以及当前出口模式 `egress` 和透明出口可用性 `egressInfo` |
 | `GET /api/egress` | 读取出口与身份设置（上游口令只返回掩码）、当前生效模式 `activeMode`、`restartRequired` 与透明出口状态 |
 | `POST /api/egress` | 修改出口与身份设置，字段为 `egress:{mode,upstream?}` 和 `identity:{timezone,locale,permissions,profileMode,leaseContexts}`；校验失败返回 400 和中文错误信息 |
+| `POST /api/restart` | 使用已保存的设置重启浏览器，成功后返回与 `GET /api/egress` 相同的状态。网页请求携带当前控制端的 `X-Client`，也可使用 Bearer 令牌。存在 Agent 租约时返回 409，并发重启合并为一次，启动失败返回 503 |
 | `GET /api/diagnostics` | 获取浏览器、当前页存储状态、出口与时区语言和最近访问事件 |
 | `GET /api/tabs` | 获取标签、活动 ID、下载和待处理弹窗 |
 | `GET /api/screenshot` | 活动页面 PNG |

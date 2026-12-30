@@ -10,7 +10,8 @@ import {
 } from '@/components/ui/settings-row'
 import { ErrorState } from '@/components/ui/error-state'
 import { ScrollArea } from '@/components/ui/scroll-area'
-import { ChevronLeft, Globe } from '@/lib/icons'
+import { ChevronLeft, Globe, Refresh } from '@/lib/icons'
+import { tell } from './session'
 
 // 与 server/settings.js 的 publicSettings() 返回结构一致（口令只返回是否已配置与打码地址）。
 type Settings = {
@@ -41,11 +42,18 @@ const allowDeny = [
   { value: 'deny', label: '拒绝' },
   { value: 'allow', label: '允许' },
 ]
-const modeNames = { 'policy-proxy': '策略代理', transparent: '透明出口' }
+function RestartLabel({ children }: { children: string }) {
+  return (
+    <span className="restart-label" title="重启后生效">
+      {children}
+      <sup aria-hidden="true">*</sup>
+    </span>
+  )
+}
 
 // 二级菜单「菜单 → 出口与身份」：出口模式、上游代理、时区/语言对齐、站点权限与 profile 隔离。
 // 所有项保存在服务端 DATA_DIR/settings.json（/api/egress），不在代码里写死。
-export function EgressSettings({ onBack }: { onBack: () => void }) {
+export function EgressSettings({ onBack, clientId }: { onBack: () => void; clientId: string }) {
   const [state, setState] = useState<State | null>(null)
   const [error, setError] = useState('')
   const [revision, reload] = useState(0)
@@ -54,9 +62,13 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
   const [locale, setLocale] = useState('')
   const [saveKey, setSaveKey] = useState('')
   const [saveError, setSaveError] = useState('')
+  const [restarting, setRestarting] = useState(false)
+  const [restartError, setRestartError] = useState('')
+  const restartRequest = useRef(false)
   const saving = useRef(false)
   const saveStatus = useSaveStatus()
   const pending = saveStatus.status === 'saving'
+  const busy = pending || restarting
 
   useEffect(() => {
     const controller = new AbortController()
@@ -78,7 +90,7 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
   }, [revision])
 
   function save(key: string, patch: Patch, options: { upstream?: string } = {}) {
-    if (!state || saving.current || pending) return
+    if (!state || saving.current || pending || restartRequest.current) return
     saving.current = true
     setSaveKey(key)
     setSaveError('')
@@ -122,6 +134,26 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
     }
   }
 
+  async function restart() {
+    if (!state || saving.current || pending || restartRequest.current) return
+    restartRequest.current = true
+    setRestarting(true)
+    setRestartError('')
+    try {
+      const res = await fetch('/api/restart', { method: 'POST', headers: { 'X-Client': clientId } })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || '重启失败，请重试')
+      setState(data)
+      saveStatus.reset()
+      tell('浏览器已重启')
+    } catch (e) {
+      setRestartError(e instanceof Error ? e.message : '重启失败，请重试')
+    } finally {
+      restartRequest.current = false
+      setRestarting(false)
+    }
+  }
+
   const header = (
     <div className="egress-head">
       <Button variant="ghost" size="sm" leadingIcon={<ChevronLeft />} onClick={onBack} aria-label="返回菜单">
@@ -130,6 +162,17 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
       <strong>
         <Globe size={14} /> 出口与身份
       </strong>
+      <Button
+        variant={state?.restartRequired ? 'primary' : 'ghost'}
+        size="sm"
+        leadingIcon={<Refresh />}
+        loading={restarting}
+        disabled={!state || pending}
+        aria-label="重启浏览器"
+        onClick={restart}
+      >
+        重启
+      </Button>
     </div>
   )
 
@@ -160,29 +203,21 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
     <div className="egress-panel">
       {header}
       <ScrollArea className="egress-scroll" contentClassName="egress-body" aria-label="出口与身份设置">
-        {state.restartRequired && (
-          <p className="egress-notice" role="status">
-            配置已保存，重启 Tabstream 服务后生效。
-          </p>
-        )}
-        <SettingsGroup title="网络出口" description="更改出口模式与上游代理后需重启服务。">
-          <SettingsRow
-            label="出口模式"
-            description={'当前使用' + modeNames[state.activeMode]}
-            {...feedback('mode')}
-          >
+        {restartError && <ErrorState heading={restartError} retryLabel="重试重启" onRetry={restart} />}
+        <SettingsGroup title="网络出口">
+          <SettingsRow label={<RestartLabel>出口模式</RestartLabel>} {...feedback('mode')}>
             <SettingsSelect
               options={[
                 { value: 'policy-proxy', label: '策略代理' },
                 { value: 'transparent', label: '透明出口', disabled: !transparent.available },
               ]}
               value={state.egress.mode}
-              disabled={pending}
+              disabled={busy}
               onValueChange={(mode) => save('mode', { egress: { mode: mode as Settings['egress']['mode'] } })}
             />
           </SettingsRow>
           <SettingsRow
-            label="上游代理"
+            label={<RestartLabel>上游代理</RestartLabel>}
             className="egress-field"
             description={
               upstream === ''
@@ -209,7 +244,7 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
                 variant="secondary"
                 size="sm"
                 loading={pending && saveKey === 'upstream'}
-                disabled={pending ? saveKey !== 'upstream' : upstream === null}
+                disabled={restarting || (pending ? saveKey !== 'upstream' : upstream === null)}
                 onClick={() => save('upstream', {}, { upstream: upstream?.trim() ?? '' })}
               >
                 保存代理
@@ -223,8 +258,8 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
           )}
         </SettingsGroup>
 
-        <SettingsGroup title="身份环境" description="留空跟随服务器，更改后需重启服务。">
-          <SettingsRow label="时区" description="IANA 时区">
+        <SettingsGroup title="身份环境">
+          <SettingsRow label={<RestartLabel>时区</RestartLabel>} description="IANA 时区">
             <Input
               aria-label="时区"
               className="w-56"
@@ -237,7 +272,7 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
               }}
             />
           </SettingsRow>
-          <SettingsRow label="语言" description="BCP 47 标签">
+          <SettingsRow label={<RestartLabel>语言</RestartLabel>} description="BCP 47 标签">
             <Input
               aria-label="语言"
               className="w-56"
@@ -255,7 +290,7 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
               variant="secondary"
               size="sm"
               loading={pending && saveKey === 'identity'}
-              disabled={pending ? saveKey !== 'identity' : !identityDirty}
+              disabled={restarting || (pending ? saveKey !== 'identity' : !identityDirty)}
               onClick={() =>
                 save('identity', { identity: { timezone: timezone.trim(), locale: locale.trim() } })
               }
@@ -271,7 +306,7 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
               <SettingsSelect
                 options={allowDeny}
                 value={state.identity.permissions[name]}
-                disabled={pending}
+                disabled={busy}
                 onValueChange={(value) =>
                   save(name, { identity: { permissions: { ...state.identity.permissions, [name]: value } } })
                 }
@@ -282,7 +317,7 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
 
         <SettingsGroup title="Profile 隔离">
           <SettingsRow
-            label="Profile 模式"
+            label={<RestartLabel>Profile 模式</RestartLabel>}
             description={
               state.identity.profileMode === 'ephemeral' ? '每次启动清空，不保留登录态' : '跨重启持久保存'
             }
@@ -294,7 +329,7 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
                 { value: 'ephemeral', label: '临时' },
               ]}
               value={state.identity.profileMode}
-              disabled={pending}
+              disabled={busy}
               onValueChange={(value) =>
                 save('profile', { identity: { profileMode: value as Settings['identity']['profileMode'] } })
               }
@@ -307,7 +342,7 @@ export function EgressSettings({ onBack }: { onBack: () => void }) {
           >
             <SettingsSwitch
               checked={state.identity.leaseContexts}
-              disabled={pending}
+              disabled={busy}
               onCheckedChange={(checked) => save('lease', { identity: { leaseContexts: checked } })}
             />
           </SettingsRow>
