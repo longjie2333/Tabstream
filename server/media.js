@@ -166,15 +166,18 @@ export class Media {
       if (old) await old.send('Page.stopScreencast').catch(() => {})
       const tab = this.browser.active
       if (generation !== this.generation || !tab) return
-      this.browser.publish()
-      await tab.send('Emulation.setDeviceMetricsOverride', {
-        mobile: false,
-        deviceScaleFactor: this.zoom,
-        width: Math.round(this.width / this.zoom),
-        height: Math.round(this.height / this.zoom),
-      })
+      // 不使用 Emulation.setDeviceMetricsOverride：真实窗口由 Browser.setWindowBounds 调整，
+      // 缩放走 Chrome 自己的 page zoom（扩展 chrome.tabs.setZoom），DPR 固定为 1。
+      await this.browser.prepareViewport?.(tab, this.width, this.height, this.zoom)
       if (generation !== this.generation || !this.browser.clients.size) return
       this.tab = tab
+      const view = tab.media
+      if (view) {
+        // 画面是内容区的物理像素：CSS 视口 × 缩放系数。
+        this.width = Math.max(2, Math.round((view.innerWidth * view.zoom) / 2) * 2)
+        this.height = Math.max(2, Math.round((view.innerHeight * view.zoom) / 2) * 2)
+        this.browser.publish()
+      }
       if (!tab.url && !tab.loading) return
       await tab.send('Page.startScreencast', {
         format: 'jpeg',

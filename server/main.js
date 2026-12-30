@@ -21,6 +21,8 @@ import { Browser } from './browser.js'
 import { auth } from './security.js'
 import { resolveTarget } from './policy.js'
 import { events } from './diagnostics.js'
+import { loadSettings, saveSettings, publicSettings, sameLaunch, normalizeSettings } from './settings.js'
+import { transparentStatus } from './egress.js'
 
 process.umask(0o077)
 const dir = resolve(process.env.DATA_DIR || join(homedir(), '.local/share/tabstream'))
@@ -31,11 +33,104 @@ if ((statSync(file).mode & 0o077) !== 0) chmodSync(file, 0o600)
 const token = readFileSync(file, 'utf8').trim()
 if (token.length < 32) throw new Error('访问令牌过短')
 const authorized = auth(token)
-const cdp = new Protocol()
-await cdp.launch(dir, Number(process.env.CDP_PORT || 9222))
-const browser = new Browser(cdp, dir)
-await browser.start()
+let settings = loadSettings(dir)
+let launchedSettings = settings
+// 浏览器实例。identity.leaseContexts 开启时，每个新租约都会换成一个清空过的临时 profile（租约结束即丢弃），
+// 不同会话的 cookie/存储互相隔离；关闭时共享一个持久 profile。
+let cdp, browser, launchDir = dir, launchSettings = settings
+let leaseTimer, controller
+function updateWebAuthn() {
+  browser.webAuthn.setController(!browser.lease && controller?.passkeys ? controller : undefined)
+}
+const wsClients = new Set()
+async function startBrowser(instanceDir, instanceSettings) {
+  launchDir = instanceDir
+  launchSettings = instanceSettings
+  const protocol = new Protocol()
+  await protocol.launch(instanceDir, process.env.CDP_PORT || 9222, instanceSettings)
+  const instance = new Browser(protocol, instanceDir, instanceSettings)
+  instance.onFile = (message) => {
+    if (!instance.lease) controller?.send(JSON.stringify(message))
+  }
+  protocol.on('exit', () => {
+    if (cdp !== protocol || protocol.closing) return
+    console.error('浏览器意外退出，正在重新启动')
+    restartBrowser().catch((error) => {
+      console.error('浏览器重启失败', error.message)
+      process.exit(1)
+    })
+  })
+  await instance.start()
+  // 把已有前端连接接到新实例上，并通知它们重连（会重新收到 hello/state）。
+  const old = browser
+  cdp = protocol
+  browser = instance
+  for (const client of wsClients) {
+    browser.clients.add(client)
+    try {
+      client.send(JSON.stringify({ type: 'control', owned: client === controller }))
+      client.send(JSON.stringify({ type: 'reset' }))
+    } catch {}
+  }
+  if (old) old.cdp.closing = true
+  updateWebAuthn()
+  if (controller?.config) await browser.media.configure(controller.config).catch(() => {})
+}
+async function stopBrowser(instance) {
+  if (!instance?.cdp) return
+  const protocol = instance.cdp
+  protocol.closing = true
+  clearInterval(instance.titleTimer)
+  protocol.stop?.()
+  protocol.ws?.close()
+  for (let i = 0; i < 80; i++) {
+    if (protocol.exited || protocol.ws?.readyState === 3) break
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+}
+// 用新的设置重启浏览器实例（保持前端 WS 连接不断开）。顺序执行，避免并发切换。
+let switching = Promise.resolve()
+function restartBrowser(instanceDir = launchDir, instanceSettings = launchSettings) {
+  const run = async () => {
+    await stopBrowser(browser)
+    await startBrowser(instanceDir, instanceSettings)
+    return browser
+  }
+  switching = switching.then(run, run)
+  return switching
+}
+await startBrowser(dir, settings)
 const started = new Date().toISOString()
+let transparent = { available: process.platform === 'linux', reason: process.platform === 'linux' ? '' : '透明出口仅支持 Linux' }
+transparentStatus().then((status) => (transparent = { ...status, checked: true }))
+async function egressState() {
+  if (process.platform === 'linux') transparent = await transparentStatus()
+  return {
+    ...publicSettings(settings),
+    activeMode: cdp.mode,
+    restartRequired: !sameLaunch(settings, launchedSettings),
+    transparent,
+  }
+}
+function setLease(value) {
+  clearTimeout(leaseTimer)
+  browser.lease = value
+  updateWebAuthn()
+  if (value) leaseTimer = setTimeout(() => setLease(null), 60000)
+  browser.publish()
+}
+// 每个新租约开始前：若开启了租约上下文隔离，就重启成清空后的临时 profile（同一份出口/时区/语言设置）。
+async function contextForLease() {
+  if (!settings.identity.leaseContexts) return
+  const ephemeral = { ...launchedSettings, identity: { ...launchedSettings.identity, profileMode: 'ephemeral' } }
+  await restartBrowser(launchDir, ephemeral)
+}
+function canDrive(req) {
+  return browser.lease && req.headers['x-lease'] === browser.lease
+}
+function human(req) {
+  return !browser.lease && controller && controller.clientId === req.headers['x-client']
+}
 const types = {
   '.jpg': 'image/jpeg',
   '.png': 'image/png',
@@ -97,26 +192,6 @@ async function external(input) {
     get.on('error', fail)
   })
 }
-let leaseTimer, controller
-function updateWebAuthn() {
-  browser.webAuthn.setController(!browser.lease && controller?.passkeys ? controller : undefined)
-}
-browser.onFile = (message) => {
-  if (!browser.lease) controller?.send(JSON.stringify(message))
-}
-function setLease(value) {
-  clearTimeout(leaseTimer)
-  browser.lease = value
-  updateWebAuthn()
-  if (value) leaseTimer = setTimeout(() => setLease(null), 60000)
-  browser.publish()
-}
-function canDrive(req) {
-  return browser.lease && req.headers['x-lease'] === browser.lease
-}
-function human(req) {
-  return !browser.lease && controller && controller.clientId === req.headers['x-client']
-}
 const uploads = new Map()
 function discard(group, batch) {
   if (uploads.get(group) === batch) uploads.delete(group)
@@ -145,25 +220,56 @@ async function route(req, res) {
     const page = browser.active
     let storage
     if (page?.url && !page.error) {
-      const { result } = await page
-        .send('Runtime.evaluate', {
-          expression: `(() => {
+      const value = await browser
+        .inspect(
+          page,
+          `(() => {
           let local = false
           try { local = window.localStorage.length >= 0 } catch {}
           return [navigator.cookieEnabled === true, local]
         })()`,
-          returnByValue: true,
-          timeout: 500,
-        })
-        .catch(() => ({}))
-      if (result?.value?.length === 2)
-        storage = { cookies: result.value[0] === true, local: result.value[1] === true }
+        )
+        .catch(() => null)
+      if (Array.isArray(value) && value.length === 2)
+        storage = { cookies: value[0] === true, local: value[1] === true }
     }
-    return json(res, { display: cdp.display, product, storage, events })
+    return json(res, { display: cdp.display, product, storage, events, egress: { mode: cdp.mode, ...publicSettings(settings).egress, timezone: settings.identity.timezone, locale: settings.identity.locale } })
   }
   if (path === '/api/health') {
     const { product } = await cdp.send('Browser.getVersion')
-    return json(res, { ok: true, cdp: product, display: cdp.display, pid: process.pid, started })
+    return json(res, {
+      ok: true,
+      cdp: product,
+      display: cdp.display,
+      pid: process.pid,
+      started,
+      egress: cdp.mode,
+      egressInfo: transparent,
+    })
+  }
+  if (path === '/api/egress') {
+    if (req.method === 'GET') return json(res, await egressState())
+    if (req.method !== 'POST') return res.writeHead(405).end()
+    const input = await body(req)
+    if (input && typeof input === 'object' && input.egress && input.egress.upstream === undefined)
+      input.egress.upstream = settings.egress.upstream
+    let next
+    try {
+      next = normalizeSettings(input, settings)
+      // 透明出口需要本机已安装并运行 egressd；不可用时直接告知，不保存一个用不了的配置。
+      if (next.egress.mode === 'transparent') {
+        const status = await transparentStatus()
+        if (!status.available) return json(res, { error: '透明出口不可用：' + (status.reason || '未安装') }, 400)
+      }
+    } catch (error) {
+      return json(res, { error: error.message }, 400)
+    }
+    // 上游代理口令不回显：请求里不带 upstream 时沿用原值；显式传空字符串表示清除。
+    const saved = saveSettings(dir, next)
+    settings = saved
+    browser.settings = saved
+    await browser.applyPermissions()
+    return json(res, await egressState())
   }
   if (path === '/api/tabs') return json(res, browser.state())
   if (path === '/api/screenshot') {
@@ -200,7 +306,13 @@ async function route(req, res) {
   if (path === '/api/lease') {
     const { release } = await body(req)
     if (browser.lease && !canDrive(req)) return json(res, { error: '已有 Agent 控制浏览器' }, 409)
-    setLease(release ? null : browser.lease || randomUUID())
+    if (release) {
+      setLease(null)
+      return json(res, { lease: browser.lease, ttl: 60 })
+    }
+    const fresh = !browser.lease
+    if (fresh && settings.identity.leaseContexts) await contextForLease()
+    setLease(browser.lease || randomUUID())
     return json(res, { lease: browser.lease, ttl: 60 })
   }
   if (path === '/api/file-target') {
@@ -300,6 +412,7 @@ wss.on('connection', (ws, req) => {
   ws.pendingBytes = 0
   const send = (m) => ws.send(JSON.stringify(m))
   browser.clients.add(ws)
+  wsClients.add(ws)
   if (!controller) controller = ws
   send({
     type: 'hello',
@@ -314,6 +427,7 @@ wss.on('connection', (ws, req) => {
   ws.on('error', () => ws.terminate())
   ws.on('close', () => {
     browser.clients.delete(ws)
+    wsClients.delete(ws)
     if (controller === ws) control(browser.clients.values().next().value)
     if (!browser.clients.size) browser.media.restart()
   })
@@ -357,6 +471,7 @@ server.listen(Number(process.env.PORT || 8787), process.env.HOST || '127.0.0.1',
 function shutdown() {
   if (cdp.closing) return
   cdp.closing = true
+  clearInterval(browser.titleTimer)
   browser.save()
   clearTimeout(browser.saveTimer)
   browser.media.encoder?.close()

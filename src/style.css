@@ -274,6 +274,61 @@ input::placeholder {
 .browser-menu {
   width: 300px;
 }
+.browser-menu:has(.egress-panel) {
+  width: 400px;
+}
+.egress-panel {
+  display: flex;
+  flex-direction: column;
+  max-height: min(var(--available-height), 560px);
+  min-height: 0;
+}
+.egress-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 8px;
+  border-bottom: 1px solid var(--line-2);
+  font-size: 13px;
+}
+.egress-head strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+.egress-body {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 10px 8px 10px;
+  min-height: 0;
+}
+.egress-body section > div {
+  background: var(--frame, transparent);
+}
+.egress-body [data-status] {
+  padding: 7px 10px;
+}
+.egress-notice,
+.egress-error,
+.egress-status {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 18px;
+  border: 1px solid var(--line-2);
+  color: var(--fg-2);
+}
+.egress-error {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+}
+.egress-status {
+  margin: 12px 8px;
+}
 .browser-menu .menu-action {
   width: 100%;
   justify-content: flex-start;

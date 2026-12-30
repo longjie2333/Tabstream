@@ -1,6 +1,7 @@
 import { blocked, resolveTarget } from './policy.js'
 import { record } from './diagnostics.js'
 import net from 'node:net'
+import { connectViaProxy, parseProxyUrl } from './proxy.js'
 import http from 'node:http'
 import { timingSafeEqual, createHmac } from 'node:crypto'
 
@@ -58,22 +59,45 @@ export function resolvePublic(hostname) {
   return resolveTarget(new URL('https://' + hostname))
 }
 // Use the checked address for the actual TCP connection, including redirects and subresources.
-export async function proxy() {
+// `resolve(url)` must return the IP to dial; `dial(ip, port)` opens that connection (direct or via upstream proxy).
+export async function proxy({ upstream = '', resolve = resolveTarget, onListen } = {}) {
+  const via = upstream ? parseProxyUrl(upstream) : null
+  const dial = via
+    ? (host, port) => connectViaProxy(via, host, port)
+    : (host, port) => net.connect(port, host)
+  const deny = (error) => {
+    if (!error.status) record('连接', '', error.code || error.message || '连接失败')
+    return error
+  }
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url)
       if (url.protocol !== 'http:') blocked(url)
-      const hostname = await resolveTarget(url)
-      const headers = { ...req.headers, host: url.host }
+      const hostname = await resolve(url).catch((error) => {
+        throw deny(error)
+      })
+      const headers = { ...req.headers, host: url.host, connection: 'close' }
       delete headers['proxy-authorization']
+      delete headers['proxy-connection']
+      const port = Number(url.port || 80)
+      let socket
+      if (via) {
+        try {
+          socket = await dial(hostname, port)
+        } catch (error) {
+          throw deny(Object.assign(new Error('无法通过上游代理连接目标'), { status: 502, code: error.code }))
+        }
+        if (res.destroyed) return socket.destroy()
+      }
       const upstream = http.request(
         {
           hostname,
-          port: url.port || 80,
+          port,
           path: url.pathname + url.search,
           method: req.method,
           headers,
           agent: false,
+          ...(via ? { createConnection: () => socket } : {}),
         },
         (response) => {
           res.writeHead(response.statusCode, response.headers)
@@ -96,23 +120,30 @@ export async function proxy() {
     socket.on('error', () => socket.destroy())
     try {
       const url = new URL('https://' + req.url)
-      const host = await resolveTarget(url)
-      if (socket.destroyed) return
-      const upstream = net.connect(Number(url.port || 443), host, () => {
-        socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
-        if (head.length) upstream.write(head)
-        socket.pipe(upstream).pipe(socket)
-      })
+      let upstream
+      try {
+        const host = await resolve(url)
+        if (socket.destroyed) return
+        upstream = await dial(host, Number(url.port || 443))
+      } catch (error) {
+        if (!error.status) record('连接', url.origin, error.code || '连接失败')
+        return socket.end(error.status === 502 || error.code ? 'HTTP/1.1 502 Bad Gateway\r\n\r\n' : 'HTTP/1.1 403 Forbidden\r\n\r\n')
+      }
+      if (socket.destroyed) return upstream.destroy()
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      if (head.length) upstream.write(head)
+      socket.pipe(upstream).pipe(socket)
       upstream.on('error', (error) => {
         record('连接', url.origin, error.code || '连接失败')
         socket.destroy()
       })
       upstream.on('close', () => socket.destroy())
       socket.on('close', () => upstream.destroy())
-    } catch (error) {
-      socket.end(error.status === 502 ? 'HTTP/1.1 502 Bad Gateway\r\n\r\n' : 'HTTP/1.1 403 Forbidden\r\n\r\n')
+    } catch {
+      socket.end('HTTP/1.1 403 Forbidden\r\n\r\n')
     }
   })
   await new Promise((ok, fail) => server.once('error', fail).listen(0, '127.0.0.1', ok))
+  onListen?.(server)
   return server.address().port
 }

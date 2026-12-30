@@ -85,7 +85,7 @@ export function blocked(url, message = '已阻止访问受限地址或协议', r
   throw Object.assign(new Error(message), { status: 403 })
 }
 
-export function compilePolicy(config, resolve = lookup) {
+function compileRules(config) {
   fields(config, ['defaultAction', 'defaultMessage', 'rules'])
   validate(['allow', 'deny'].includes(config.defaultAction), 'defaultAction')
   validate(config.defaultMessage === undefined || typeof config.defaultMessage === 'string', 'defaultMessage')
@@ -99,16 +99,59 @@ export function compilePolicy(config, resolve = lookup) {
     }
   })
   validate(new Set(rules.map((rule) => rule.name)).size === rules.length, '规则重名')
+  return { rules, fallback }
+}
+
+function classify(ip) {
+  const range = ip.range()
+  return {
+    range,
+    publicIP: range === 'unicast' && (ip.kind() === 'ipv4' || ip.match(ipaddr.parse('2000::'), 3)),
+    privateIP: ['private', 'uniqueLocal'].includes(range),
+  }
+}
+
+// 对已解析的结果应用规则。不通过时抛出与 blocked() 相同的错误，并返回命中的规则。
+function decide(url, host, answers, rules, fallback) {
+  const candidates = rules.filter((rule) =>
+    rule.matches(host, url.protocol.slice(0, -1), Number(url.port || (url.protocol === 'https:' ? 443 : 80))),
+  )
+  const deny = (rule, address) =>
+    blocked(url, rule.message || '访问被策略阻止 · ' + rule.name, rule.name, address)
+  // A terminal domain/protocol decision can reject a request without leaking it to DNS.
+  const first = candidates[0] || fallback
+  if (!first.networks && first.action === 'deny') deny(first)
+  const local = /(^|\.)(local|internal)$/i.test(host)
+  if (local && !candidates.some((rule) => rule.networks && rule.action === 'allow')) blocked(url)
+  let selected
+  for (const { address } of answers) {
+    const ip = ipaddr.process(address)
+    const rule = candidates.find((candidate) => candidate.matchesIP(ip)) || fallback
+    if (rule.action === 'deny') deny(rule, address)
+    // Domain-only allow rules must never authorize private addresses after a DNS change.
+    const { range, publicIP, privateIP } = classify(ip)
+    if (
+      ip.toString() === '168.63.129.16' ||
+      (!publicIP && !privateIP) ||
+      ((privateIP || local) && !rule.networks)
+    )
+      blocked(url, '已阻止访问内网、元数据或保留地址', '安全边界', address + ' · ' + range)
+    selected ??= rule
+  }
+  if (selected?.message) record('允许', url.origin, selected.message, { rule: selected.name })
+  return selected
+}
+
+export function compilePolicy(config, resolve = lookup) {
+  const { rules, fallback } = compileRules(config)
   return async function resolveTarget(url) {
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) blocked(url)
     const host = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '')
     const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80))
+    // Check rules that can decide before DNS (no networks condition).
     const candidates = rules.filter((rule) => rule.matches(host, url.protocol.slice(0, -1), port))
-    const deny = (rule, address) =>
-      blocked(url, rule.message || '访问被策略阻止 · ' + rule.name, rule.name, address)
-    // A terminal domain/protocol decision can reject a request without leaking it to DNS.
     const first = candidates[0] || fallback
-    if (!first.networks && first.action === 'deny') deny(first)
+    if (!first.networks && first.action === 'deny') denyFor(url, first)
     if (/(^|\.)localhost$/i.test(host) || !host || !port) blocked(url)
     const local = /(^|\.)(local|internal)$/i.test(host)
     if (local && !candidates.some((rule) => rule.networks && rule.action === 'allow')) blocked(url)
@@ -120,27 +163,54 @@ export function compilePolicy(config, resolve = lookup) {
       record('DNS', url.origin, error.code || '无法解析目标地址')
       throw Object.assign(new Error('无法解析目标地址'), { status: 502 })
     }
-    let selected
-    for (const { address } of answers) {
-      const ip = ipaddr.process(address)
-      const rule = candidates.find((candidate) => candidate.matchesIP(ip)) || fallback
-      if (rule.action === 'deny') deny(rule, address)
-      // Domain-only allow rules must never authorize private addresses after a DNS change.
-      const range = ip.range()
-      const publicIP = range === 'unicast' && (ip.kind() === 'ipv4' || ip.match(ipaddr.parse('2000::'), 3))
-      const privateIP = ['private', 'uniqueLocal'].includes(range)
-      if (
-        ip.toString() === '168.63.129.16' ||
-        (!publicIP && !privateIP) ||
-        ((privateIP || local) && !rule.networks)
-      )
-        blocked(url, '已阻止访问内网、元数据或保留地址', '安全边界', address + ' · ' + range)
-      selected ??= rule
-    }
-    if (selected.message) record('允许', url.origin, selected.message, { rule: selected.name })
+    decide(url, host, answers, rules, fallback)
     return answers[0].address
   }
 }
 
-const file = process.env.ACCESS_POLICY || new URL('./access.json', import.meta.url)
-export const resolveTarget = compilePolicy(JSON.parse(readFileSync(file, 'utf8')))
+function denyFor(url, rule) {
+  blocked(url, rule.message || '访问被策略阻止 · ' + rule.name, rule.name)
+}
+
+// 透明出口网关的 DNS 层校验：拿到解析结果后按主机名整体应用允许/拒绝规则。
+// DNS 层看不到端口与协议，因此只要命中主机名的规则里有拒绝就拒绝（偏保守，不误放）。
+// 返回 { ok, message, rule }，供转发器生成可读的拒绝应答与诊断记录。
+export function compileHostCheck(config) {
+  const { rules, fallback } = compileRules(config)
+  return function check(hostname, addresses = []) {
+    const deny = (rule) => ({
+      ok: false,
+      message: rule.message || '访问被策略阻止 · ' + rule.name,
+      rule: rule.name,
+    })
+    let host
+    try {
+      host = domainToASCII(String(hostname || '').replace(/\.$/, '').toLowerCase())
+    } catch {
+      return deny(fallback)
+    }
+    if (!host) return deny(fallback)
+    const candidates = rules.filter((rule) => rule.matches(host, 'https', 443) || rule.matches(host, 'http', 80))
+    const local = /(^|\.)(local|internal)$/i.test(host)
+    if (local && !candidates.some((rule) => rule.networks && rule.action === 'allow')) return deny(fallback)
+    const first = candidates[0] || fallback
+    if (!first.networks && first.action === 'deny') return deny(first)
+    for (const address of addresses) {
+      let ip
+      try {
+        ip = ipaddr.process(address)
+      } catch {
+        return deny(fallback)
+      }
+      const rule = candidates.find((candidate) => candidate.matchesIP(ip)) || fallback
+      if (rule.action === 'deny') return deny(rule)
+      const { range, publicIP, privateIP } = classify(ip)
+      if (ip.toString() === '168.63.129.16' || (!publicIP && !privateIP) || ((privateIP || local) && !rule.networks))
+        return { ok: false, message: '已阻止访问内网、元数据或保留地址', rule: '安全边界' }
+    }
+    return { ok: true, rule: first.name, message: first.message || '' }
+  }
+}
+
+export const policyConfig = JSON.parse(readFileSync(process.env.ACCESS_POLICY || new URL('./access.json', import.meta.url), 'utf8'))
+export const resolveTarget = compilePolicy(policyConfig)
