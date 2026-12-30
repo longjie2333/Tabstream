@@ -91,11 +91,11 @@ export function cleanupNetwork(uid) {
 // tun2socks 以 root 运行不在该范围内，因此不受影响。
 export function routingCommands(uid) {
   return [
-    ['ip', 'tuntap', 'add', 'dev', TUN, 'mode', 'tun'],
-    ['ip', 'link', 'set', TUN, 'mtu', '1500', 'up'],
-    ['ip', 'addr', 'replace', '198.18.0.1/30', 'dev', TUN],
-    ['ip', 'rule', 'add', 'pref', String(PREF), 'uidrange', `${uid}-${uid}`, 'lookup', String(TABLE)],
-    ['ip', 'route', 'replace', 'default', 'dev', TUN, 'table', String(TABLE)],
+    ['ip', ['tuntap', 'add', 'dev', TUN, 'mode', 'tun']],
+    ['ip', ['link', 'set', TUN, 'mtu', '1500', 'up']],
+    ['ip', ['addr', 'replace', '198.18.0.1/30', 'dev', TUN]],
+    ['ip', ['rule', 'add', 'pref', String(PREF), 'uidrange', `${uid}-${uid}`, 'lookup', String(TABLE)]],
+    ['ip', ['route', 'replace', 'default', 'dev', TUN, 'table', String(TABLE)]],
   ]
 }
 

@@ -59,7 +59,11 @@ t2s=$runtime/bin/tun2socks
 if [[ ! -x $t2s ]];then
  t2s_arch=$(uname -m); case "$t2s_arch" in x86_64|amd64) t2s_arch=amd64;; aarch64|arm64) t2s_arch=arm64;; *) t2s_arch=;; esac
  if [[ -n $t2s_arch ]] && curl --retry 3 -fsSL "https://github.com/xjasonlyu/tun2socks/releases/download/v2.7.0/tun2socks-linux-$t2s_arch.zip" -o "$work/tun2socks.zip";then
-  unzip -q -o "$work/tun2socks.zip" tun2socks -d "$runtime/bin" && chmod 755 "$t2s" || rm -f "$t2s"
+  # 压缩包内文件名是 tun2socks-linux-amd64，解压后统一改名为 tun2socks。
+  if unzip -q -o "$work/tun2socks.zip" -d "$work/t2s";then
+   t2s_file=$(find "$work/t2s" -maxdepth 1 -type f -name 'tun2socks*' | head -n 1)
+   [[ -n $t2s_file ]] && install -m 755 "$t2s_file" "$t2s" || rm -f "$t2s"
+  fi
  fi
 fi
 id tabstream &>/dev/null || useradd --system --home-dir "$data" --create-home --shell /usr/sbin/nologin tabstream

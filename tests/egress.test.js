@@ -24,6 +24,7 @@ import { answerAddresses, buildQuery, DnsForwarder, nxdomain, parseQuestion, ser
 import { firewallRules, tun2socksArgs, tunProxyUrl, workareaScript } from '../server/egress.js'
 import { chromeArgs, envFor, EXTENSIONS } from '../server/cdp.js'
 import { compileHostCheck, compilePolicy } from '../server/policy.js'
+import { routingCommands } from '../server/egressd.js'
 
 test('proxy URLs: schemes, defaults, credentials, validation and masking', () => {
   assert.deepEqual(parseProxyUrl('socks5://u:p@Host.example:1081'), {
@@ -356,6 +357,17 @@ test('firewall rules keep DNS DNAT, DNS-forwarder ACCEPT and private-range REJEC
 })
 
 test('tun2socks arguments and proxy URL conversion (direct, socks5, socks5h, http with auth)', () => {
+  // routingCommands 返回 [command, args]，args 必须是数组（曾因写成字符串导致 egressd 启动失败）。
+  const commands = routingCommands(1234)
+  assert.ok(commands.length >= 5)
+  for (const entry of commands) {
+    assert.equal(entry.length, 2)
+    assert.equal(typeof entry[0], 'string')
+    assert.ok(Array.isArray(entry[1]) && entry[1].every((part) => typeof part === 'string'))
+  }
+  assert.deepEqual(commands[0], ['ip', ['tuntap', 'add', 'dev', 'tun0', 'mode', 'tun']])
+  assert.ok(commands.some(([c, a]) => c === 'ip' && a.join(' ') === 'rule add pref 100 uidrange 1234-1234 lookup 100'))
+  assert.ok(commands.some(([c, a]) => c === 'ip' && a.join(' ') === 'route replace default dev tun0 table 100'))
   assert.equal(tunProxyUrl(''), 'direct://')
   assert.equal(tunProxyUrl('socks5://u:p@h:1080'), 'socks5://u:p@h:1080')
   assert.equal(tunProxyUrl('socks5h://h:1081'), 'socks5://h:1081')
